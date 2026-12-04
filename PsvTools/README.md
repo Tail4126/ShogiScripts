@@ -34,10 +34,12 @@ Windows のコマンドプロンプトだけで回せるようにしています
 
 - やねうら王どうしを大量に自己対局させ、**評価値と勝敗の付いた局面 (教師データ)** を作る
 - 対局が終わったあと、終局側から局面を**解析し直して評価値の質を上げる**
+- 教師エンジンの評価値を、別のエンジンの**評価値の尺度に換算**して書き出す
+- 玉が珍しい位置にある局面から**枝分かれの局面**を作り、少ない局面を補う
 - 作った教師データが**壊れていないか検査**し、壊れた対局を取り除く
 - **最大手数で終わった引き分け**の対局を取り除く
 - **学習用と検証用に分ける** (同じ対局の局面が両方に入らないように)
-- **シャッフル**・**重複局面のまとめ**
+- **シャッフル**・**重複局面のまとめ** (重複の多い局面には実際の勝率を混ぜる。混ぜる割合 K の推定も)
 - 評価値を勝率に直すときの**係数 (スケール) を推定**する
 - BulletOu の進行度学習で使う**対局単位の棋譜 (.pack)** を作る
 - 2 つのエンジンを対局させて**勝率・Elo・SPRT** を出す (新しい評価関数が強くなったかの確認)
@@ -82,6 +84,8 @@ python yo_selfplay_psv.py --help
 | **.pack** | 対局単位の棋譜ファイル。BulletOu の進行度 (progress) の学習に使う |
 | **USI** | 将棋エンジンと GUI がやり取りする決まり (プロトコル) |
 | **ノード数 (nodes)** | エンジンが 1 手を考えるときに調べる局面の数。多いほど強いが時間がかかる |
+| **S (勝率の係数)** | 評価値を勝率に直す式 `勝率 = 1 / (1 + exp(-評価値 / S))` の S。エンジンごとの「評価値の大きさ」を表す |
+| **静止探索 (qsearch)** | 駒の取り合いだけを読む探索。やねうら王の `qsearch_psv` で、局面を取り合いが終わった静かな局面に置き換えられる |
 | **SPRT** | 「強くなったか/なっていないか」が統計的にはっきりした時点で対局を打ち切る方法 |
 | **venv** | Python の仮想環境。このスクリプト用のライブラリを、PC 全体とは分けて入れておける |
 
@@ -95,7 +99,7 @@ python yo_selfplay_psv.py --help
 | [Python](https://www.python.org/) 3.10 以降 | 作者は 3.15 で使っています |
 | [numpy](https://numpy.org/) | ほぼすべてのスクリプトで使います |
 | [cshogi](https://github.com/TadaoYamaoka/cshogi) | 将棋の盤面処理ライブラリ。上の表で「必要」のスクリプトで使います |
-| [やねうら王](https://github.com/yaneurao/YaneuraOu) | 教師データを作るエンジン。NNUE 版の実行ファイルと評価関数 (`eval\nn.bin`) |
+| [やねうら王](https://github.com/yaneurao/YaneuraOu) | 教師データを作るエンジン (駒得版などでも可)。評価値の尺度を合わせる基準のエンジンや、学習した評価関数を試す NNUE 版も使います。`qsearch_psv` コマンドは新しい版のやねうら王に入っています |
 | [BulletOu](https://github.com/yaneurao/BulletOu) | 教師データから評価関数を学習するツール (NVIDIA GPU で動きます) |
 
 > **AVX2 のない古い CPU (Sandy Bridge / Ivy Bridge など) をお使いの方へ**
@@ -214,144 +218,391 @@ python C:\ShogiScripts\PsvTools\psv_check.py --help
 
 ## 使い方 (1 サイクルの流れ)
 
-作業フォルダに移動してから実行します。以下のコマンドは例なので、局数やノード数は自分の PC に合わせて変えてください。
+ここでは、作者が実際に回している手順をそのまま紹介します。
+局数・探索の深さ・乱数の seed などの数値は例です。自分の PC や目的に合わせて変えてください。
+
+### 準備
+
+コマンドプロンプトで venv を有効にし、作業フォルダに移動してから実行します。
 
 ```bat
 C:\venvs\shogi_env\Scripts\activate
 cd /d D:\shogi\work
 ```
 
-作業フォルダには、やねうら王の実行ファイル (例: `YaneuraOu.exe`) と評価関数 (`eval\nn.bin`) を置いておきます。
+作業フォルダには、次のものを置いておきます。
+
+| もの | 説明 |
+|---|---|
+| **教師エンジン** (例: `teacher_engine.exe`) | 自己対局で棋譜を作り、局面に評価値を付けるやねうら王 |
+| **基準エンジン** (例: `ref_engine.exe` と評価関数のフォルダ) | 評価値の大きさ (尺度) を合わせる相手のやねうら王。教師データは作りません |
+
+#### 教師エンジンと基準エンジンの違い
+
+この 2 つは役割がまったく違うので、最初に整理しておきます。
+
+**教師エンジン = 棋譜を作るエンジン**
+
+自己対局をして棋譜を作り、各局面に評価値を付ける役です。
+できる評価関数の「先生」なので、こう呼んでいます。
+1 局をすばやく指せることが大事なので、軽いエンジンでもかまいません。
+
+> 作者の場合: 第 1 弾の教師エンジンには、やねうら王の **駒得版 (Material Lv9)** を使いました。
+
+**基準エンジン = 評価値の「ものさし」になるエンジン**
+
+教師データは作りません。「評価値がいくつなら勝率何 % か」という**ものさし**を決めるためだけに使います。
+学習する評価関数の S (勝率の係数) と FV_SCALE を、このエンジンと同じ尺度にそろえます。
+
+なぜそろえるのかというと、エンジンによって評価値の大きさがばらばらだからです。
+たとえば駒得版は、同じくらいの形勢でも NNUE のエンジンより何倍も大きな評価値を出します。
+駒得版の評価値をそのまま教えると、できた評価関数も評価値が大きすぎるものになってしまいます。
+そこで、教師エンジンの評価値を基準エンジンの尺度に換算してから教師データに書き出します (ステップ 0 と 1)。
+こうしておくと、できた評価関数の評価値が普段見慣れた大きさになり、
+FV_SCALE も基準エンジンと同じ値で使えるので、他の評価関数とも比べやすくなります。
+
+> 作者の場合: 基準エンジンには、やねうら王 (SFNN 版) と評価関数 **TuyouraOu11Plus-20261031** (FV_SCALE=24) を使いました。
+> S と FV_SCALE の絶対的な基準を、この評価関数に合わせています。
+
+| | 教師エンジン | 基準エンジン |
+|---|---|---|
+| 役割 | 棋譜を作り、評価値を付ける | 評価値のものさし (S と FV_SCALE の基準) |
+| 使う場面 | ステップ 0 (S の測定) とステップ 1 (本番の生成) | ステップ 0 (S の測定) だけ |
+| 向いているもの | 速く指せるエンジン | 評価値の大きさを合わせたい、信頼できる評価関数 |
+| 作者の例 | やねうら王 駒得版 (Material Lv9) | やねうら王 + TuyouraOu11Plus-20261031 |
+
+> 以下のコマンドは `python C:\ShogiScripts\PsvTools\スクリプト名.py ...` の形で書いています。
+> 長いので、行の終わりの `^` で次の行に続けています (コマンドプロンプトの書き方です)。
 
 ### 全体の流れ
 
 ```mermaid
 flowchart TD
-    A[yo_selfplay_psv.py<br>自己対局で教師データを作る] --> B[psv_check.py<br>壊れていないか検査]
-    B --> C[psv_drop_maxmoves.py<br>最大手数の引き分けを除く]
-    C --> D[psv_split.py<br>学習用と検証用に分ける]
-    D --> E[psv_shuffle.py<br>学習用をシャッフル]
-    D --> F[psv_fit_scale.py<br>勝率の係数 S を推定]
-    C --> G[psv_to_pack.py<br>進行度学習用の .pack]
-    E --> H[BulletOu で学習]
-    F --> H
-    G --> H
-    H --> I[selfplay_match.py<br>新旧の評価関数を対局させる]
-    I -->|強くなっていたら新しい評価関数で| A
+    S["0. S の測定<br>教師エンジンと基準エンジンで少しだけ生成して psv_fit_scale"] --> A
+    A["1. 教師データの生成<br>yo_selfplay_psv<br>teacher.psv + branch.psv / test_raw.psv"] --> B["2. 検査<br>psv_check"]
+    B --> C["3. S の確認<br>psv_fit_scale"]
+    C --> D["4. 最大手数の対局を除く<br>psv_drop_maxmoves"]
+    D --> E["5. 重複の統計と K の推定<br>psv_dup_stats --estimate-prior"]
+    E --> F["6. 結合・重複のまとめ・シャッフル<br>psv_shuffle --dedup"]
+    F --> G["7. BulletOu で学習<br>nn.bin"]
+    G --> Q["8. qsearch_psv で局面を静かな局面に置き換え<br>やねうら王のコマンド"]
+    Q --> E2["psv_dup_stats → psv_shuffle"] --> G2["もう一度学習"]
+    D --> P["9. 進行度<br>psv_to_pack → progress-train → progress.bin"]
+    P --> G2
+    G --> M["10. 強さの確認<br>selfplay_match"]
+    G2 --> M
+    M -->|強くなっていたら次の世代へ| S
 ```
+
+8 と 9 は必要に応じて行う追加の手順です。まずは 0〜7 と 10 だけでも 1 サイクルになります。
+
+---
+
+### ステップ 0: 評価値の尺度 S を測る
+
+エンジンによって評価値の大きさが違います。たとえば駒得だけのエンジンは、NNUE のエンジンより
+同じ形勢でもずっと大きな評価値を出します。このまま学習すると、できた評価関数の評価値も大きくなりすぎます。
+
+そこで最初に、**教師エンジン**と**基準エンジン**でそれぞれ少しだけ (1 万局くらい) 教師データを作り、
+`psv_fit_scale.py` で「評価値がいくつなら勝率何 %」という尺度 S を測っておきます。
+
+```bat
+rem 教師エンジンで少しだけ作る
+python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine teacher_engine.exe ^
+  (ステップ 1 と同じオプション) ^
+  --output S-target.psv --kifu-out S-target.jsonl --games 10000 --seed 1
+
+rem 基準エンジンで少しだけ作る (評価関数の場所などのオプションを足す)
+python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine ref_engine.exe ^
+  --option EvalDir=ref_eval --option FV_SCALE=24 ^
+  (ステップ 1 と同じオプション) ^
+  --output S-ref.psv --kifu-out S-ref.jsonl --games 10000 --seed 2
+
+rem それぞれの S を測る (--sample を大きくすると全局面を使う)
+python C:\ShogiScripts\PsvTools\psv_fit_scale.py S-target.psv --sample 1000000000000
+python C:\ShogiScripts\PsvTools\psv_fit_scale.py S-ref.psv    --sample 1000000000000
+```
+
+`psv_fit_scale.py` の結果の `推定した S = ...` の値をメモします。ここでは仮に、
+教師エンジンの S を **S_target**、基準エンジンの S を **S_ref** と呼びます。
+
+結果には評価値の帯ごとに「実際の勝率」と「モデル (推定した S の式)」が並びます。
+2 つの列が近ければ、S がうまく推定できています。
+
+> 測定用の PSV でも、`psv_dup_stats.py` で序盤の局面の偏りを見たり、
+> `kifujsonl_to_kif.py` で棋譜を ShogiGUI で見たりして、生成の設定がおかしくないか確かめておくと安心です。
 
 ### ステップ 1: 教師データを作る (`yo_selfplay_psv.py`)
 
-やねうら王どうしで対局させ、終局後に局面を解析し直して PSV に書き出します。
+本番の教師データを作ります。`--score-rescale S_target:S_ref` を付けると、
+教師エンジンの評価値を基準エンジンの尺度に換算して書き出します (評価値 × S_ref ÷ S_target。詰みの値はそのまま)。
 
 ```bat
 python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py ^
-  --engine YaneuraOu.exe ^
-  --option USI_Hash=256 ^
-  --output teacher.psv ^
-  --kifu-out teacher.jsonl ^
-  --games 1000 ^
-  --workers 2 --threads 4 ^
-  --play-nodes 10000 ^
-  --priority below-normal
+  --engine teacher_engine.exe ^
+  --option USI_Hash=1024 --option PvInterval=100000000 ^
+  --option EnteringKingRule=CSARule27 ^
+  --option NetworkDelay=0 --option NetworkDelay2=0 ^
+  --option USI_OwnBook=false --option BookFile=no_book ^
+  --output teacher.psv --output-branch branch.psv --kifu-out teacher.jsonl ^
+  --games 1000000 --workers 8 --threads 1 ^
+  --play-depth 5 --analysis-depth 8 ^
+  --analysis-passes 1 --analysis-order backward --score-select last ^
+  --score-rescale S_target:S_ref ^
+  --max-moves 320 ^
+  --random-opening-ply 10-16 --random-opening-pieces multipv ^
+  --random-multipv 8 --random-multipv-diff 300 --random-multipv-depth 5 --record-random-moves ^
+  --mate-conflict last ^
+  --branch-buckets 0-7 --branch-max-score 2500 --branch-diff 250 ^
+  --branch-per-position 2 --branch-max-per-game 32 --branch-depth 8 ^
+  --go-timeout 10 --max-consecutive-timeouts 10 ^
+  --no-isready-each-game --priority below-normal ^
+  --seed 3
 ```
 
-| オプション | 意味 |
-|---|---|
-| `--engine` | やねうら王の実行ファイル |
-| `--option 名前=値` | やねうら王に渡す USI オプション (何個でも指定可) |
-| `--output` | 出力する PSV (**追記**されます) |
-| `--kifu-out` | 棋譜と評価値を JSONL で保存 (検査や KIF 変換に使うので付けておくのがおすすめ) |
-| `--games` | 今回指す対局数 |
-| `--workers` / `--threads` | 同時に指す対局数 / 1 エンジンあたりのスレッド数。`workers × threads` を CPU のスレッド数くらいにする |
-| `--play-nodes` | 1 手あたりのノード数 (`--play-time` で時間、`--play-depth` で深さも指定できる) |
-| `--priority below-normal` | 生成中も PC の他の作業が重くなりにくい |
+`S_target:S_ref` のところは、ステップ 0 で測った 2 つの値に置き換えてください (例: `--score-rescale 1400:520`)。
 
-- **止めたいとき**は `Ctrl+C` を 1 回押すと、対局中の局が終わってから止まります (もう一度押すとすぐ止まります)。
-- 出力は追記なので、**同じコマンドをもう一度実行すれば続きから増やせます**。
-- 他にも、開始局面ファイル (`--startpos-file`)、序盤のランダム手 (`--random-opening-ply`)、
-  解析の回数 (`--analysis-passes`)、評価値の選び方 (`--score-select`)、.pack の同時出力 (`--pack-out`) などがあります。
-  `--help` で確認してください。
+オプションをグループごとに説明します。
+
+| グループ | オプション | 意味 |
+|---|---|---|
+| エンジン | `--engine` / `--option 名前=値` | 使うエンジンと、エンジンに渡す USI オプション。定跡は使わない (`USI_OwnBook=false`) |
+| 出力 | `--output` | 教師データ (PSV)。**追記**されます |
+| | `--output-branch` | 枝分かれの局面を書く別の PSV (下の説明を参照) |
+| | `--kifu-out` | 棋譜と評価値の JSONL。検査や KIF 変換に使います |
+| 量と並列 | `--games` | 今回指す対局数 |
+| | `--workers` / `--threads` | 同時に指す対局数 / 1 エンジンのスレッド数。`workers × threads` を CPU のスレッド数くらいにします |
+| 思考量 | `--play-depth` / `--analysis-depth` | 対局のときと、終局後に解析し直すときの探索の深さ (`--play-nodes` などでノード数や時間でも指定できます) |
+| 解析 | `--analysis-order backward` | 終局側から開始局面へ向かって解析し直します |
+| | `--score-select last` | 局面の評価値に、最後の解析の値を使います |
+| 序盤の散らし方 | `--random-opening-ply 10-16` ほか | 10〜16 手目までを、MultiPV の上位 8 手 (最善手から 300 以内) からランダムに選んで、同じ対局ばかりにならないようにします |
+| 枝分かれ | `--branch-*` | 玉が珍しい位置にある局面 (BulletOu の k3k3 のバケット 0〜7) から 1 手だけ別の手を指した局面を作り、少ない局面を補います |
+| 安定して回す | `--go-timeout` ほか | エンジンが返事をしないときにやり直します |
+| | `--no-isready-each-game` | 対局ごとの `isready` を省いて少し速くします |
+| | `--priority below-normal` | 生成中も PC の他の作業が重くなりにくくなります |
+
+- 何日もかかるので、途中で止めてもかまいません。`Ctrl+C` を 1 回押すと、対局中の局が終わってから止まります。
+  出力は追記なので、**同じコマンドをもう一度実行すれば続きから増やせます** (`--games` はその回に指す局数です。
+  `--kifu-out` を付けていれば局番号が続きから振られ、ランダムな序盤も前回とは変わります)。
+- 目標の局数まであと何局かは、ステップ 2 の `psv_check.py --target-games 目標局数` で分かります。
+
+#### 検証用のデータは別に作る
+
+学習の途中で「学習に使っていない局面」でどれだけ当たるかを見るために、検証用のデータを
+**別の seed** で少しだけ作ります。枝分かれ (`--output-branch`) は付けません。
+
+```bat
+python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py ^
+  (ステップ 1 と同じオプション。ただし --output-branch と --branch-* は付けない) ^
+  --output test_raw.psv --kifu-out test.jsonl --games 10000 --seed 4
+```
+
+> 1 本の PSV を後から分けたいときは、`psv_split.py` を使います
+> (例: `psv_split.py teacher.psv --tail 1048576 --train train_raw.psv --test test_raw.psv`)。
+> 対局の切れ目で分けるので、同じ対局の局面が学習用と検証用の両方に入ることはありません。
 
 ### ステップ 2: 壊れていないか調べる (`psv_check.py`)
 
 ```bat
-python C:\ShogiScripts\PsvTools\psv_check.py teacher.psv --kifu teacher.jsonl
+python C:\ShogiScripts\PsvTools\psv_check.py teacher.psv --kifu teacher.jsonl --target-games 2000000
+python C:\ShogiScripts\PsvTools\psv_check.py test_raw.psv --kifu test.jsonl
+python C:\ShogiScripts\PsvTools\psv_check.py branch.psv
 ```
 
-局数・局面数と、見つかった問題が表示されます。問題がなければ終了コード 0 です。
-問題があったときは `--fix` を付けると、問題のある対局を取り除いたファイルを**別名で**作ります
-(元のファイルは書き換えません)。
+最後に `結果: 問題は見つかりませんでした` と出れば OK です。
+局数・局面数・勝敗の割合・終局理由 (詰み・最大手数・千日手・入玉宣言) なども表示されます。
+
+- **`branch.psv` は「問題があります」と出ますが、これは正常です。**
+  枝分かれの局面は 1 局の続きではなく、1〜数局面ずつの切れ切れの局面なので、
+  対局のつながりを見る検査には当てはまりません (`--fix` もかけないでください)。
+- 本当に問題があったときは `--fix` を付けると、問題のある対局を取り除いたファイルを**別名で**作ります
+  (例: `teacher.fixed.psv`)。元のファイルは書き換えません。
+- 既定では 20 万局面を抜き出して cshogi で検査します。全局面を調べるなら `--sample 0` (時間がかかります)。
+
+### ステップ 3: S を確かめる (`psv_fit_scale.py`)
+
+できた教師データの S を測ります。`--score-rescale` が効いていれば、ステップ 0 の **S_ref に近い値**になります。
 
 ```bat
-python C:\ShogiScripts\PsvTools\psv_check.py teacher.psv --kifu teacher.jsonl --fix
-rem → teacher.fixed.psv と teacher.fixed.jsonl ができる
+python C:\ShogiScripts\PsvTools\psv_fit_scale.py teacher.psv --sample 10000000
 ```
 
-> 既定では 20 万局面を抜き出して検査します。全局面を調べるなら `--sample 0` (時間がかかります)。
+ここで出た S を、この先の **`--scale` / `--dedup-scale` と、BulletOu の `wrm_target_scaling`** に使います。
+以下ではこの値を **S** と書きます。
 
-### ステップ 3: 最大手数の引き分けを取り除く (`psv_drop_maxmoves.py`)
+### ステップ 4: 最大手数の引き分けを取り除く (`psv_drop_maxmoves.py`)
 
-決着がつかず最大手数 (既定 320 手) で終わった対局は、勝敗の情報が役に立たないので取り除きます。
-**シャッフルや分割より前に**行います。
+決着がつかずに最大手数で終わった対局は、勝敗が形勢と関係ないので取り除きます (千日手の引き分けは残します)。
 
 ```bat
-python C:\ShogiScripts\PsvTools\psv_drop_maxmoves.py teacher.psv -o teacher_nomax.psv ^
+python C:\ShogiScripts\PsvTools\psv_drop_maxmoves.py teacher.psv  -o teacher_nomax.psv ^
   --kifu teacher.jsonl --kifu-out teacher_nomax.jsonl
+python C:\ShogiScripts\PsvTools\psv_drop_maxmoves.py test_raw.psv -o test_nomax.psv --kifu test.jsonl
 ```
 
-### ステップ 4: 学習用と検証用に分ける (`psv_split.py`)
+- `--kifu` を付けると、棋譜の終局理由で正確に判定します。付けなくても PSV だけで判定できます。
+- **シャッフルより前**に行います (シャッフルすると対局の切れ目が分からなくなるため)。
 
-対局の切れ目で分けるので、同じ対局の局面が学習用と検証用の両方に入ることはありません。
-**シャッフルする前に**分けてください。
+### ステップ 5: 重複局面を調べて K を決める (`psv_dup_stats.py`)
+
+平手の初期局面や序盤の局面は、何十万回も出てきます。
+こうした**重複局面**は、次のステップで 1 つにまとめます。
+そのとき「評価値」と「その局面から実際に何勝何敗だったか」をどのくらいの割合で混ぜるか (K) を、ここで推定します。
 
 ```bat
-python C:\ShogiScripts\PsvTools\psv_split.py teacher_nomax.psv --tail 1048576 --train train_raw.psv --test test.psv
+python C:\ShogiScripts\PsvTools\psv_dup_stats.py teacher_nomax.psv --out dup_main.tsv ^
+  --min-count 10 --top 0 --scale S --memory-mib 12288 --estimate-prior
 ```
 
-`--tail 1048576` は「末尾の約 100 万局面を検証用にする」という意味です。
+- `--scale` にはステップ 3 の S を入れます。
+- 結果の表の **「最適K」** (交差検証で一番よかった K) を目安に、次のステップの `--dedup-result-prior` の値を決めます。
+  重複回数の帯ごと (2〜9 回、10〜99 回、…) と全体の値が出ます。下にはモーメント法で求めた K も参考に出ます。
+- 帯によって最適 K がばらつくときや、「全体」が `結果のみ` のように極端な値になるときは、
+  帯ごとの値 (10〜99 回の帯など) やモーメント法の K を見比べて、間くらいの値を選びます。
+- `dup_main.tsv` は重複の多い順の一覧で、Excel で開けます。
+- `--memory-mib` は使ってよいメモリの目安 (MiB) です。PC のメモリに合わせてください。
 
-### ステップ 5: シャッフルする (`psv_shuffle.py`)
+### ステップ 6: 結合・重複のまとめ・シャッフル (`psv_shuffle.py`)
+
+学習用は本筋 (`teacher_nomax.psv`) と枝分かれ (`branch.psv`) を 1 本にまとめ、
+重複局面をまとめてからシャッフルします。検証用も同じ設定で作ります (seed は別にします)。
 
 ```bat
-python C:\ShogiScripts\PsvTools\psv_shuffle.py train_raw.psv -o train.psv --seed 1
+python C:\ShogiScripts\PsvTools\psv_shuffle.py teacher_nomax.psv branch.psv -o train.psv ^
+  --seed 5 --memory-mib 16384 ^
+  --dedup --dedup-mode trimmed --dedup-trim 10 --dedup-space winrate ^
+  --dedup-result-prior K --dedup-mate-conflict last --dedup-scale S --dedup-result sample
+
+python C:\ShogiScripts\PsvTools\psv_shuffle.py test_nomax.psv -o test.psv ^
+  --seed 6 --memory-mib 16384 ^
+  --dedup --dedup-mode trimmed --dedup-trim 10 --dedup-space winrate ^
+  --dedup-result-prior K --dedup-mate-conflict last --dedup-scale S --dedup-result sample
 ```
 
-- 複数のファイルをまとめることもできます (`a.psv b.psv` や `*.psv`)。
-- `--dedup` を付けると、同じ局面を 1 つにまとめます (まとめ方は `--dedup-mode` で選べます)。
-- ファイルがメモリより大きくても、一時ファイルを使って処理します。
-  **入力の約 2 倍の空きディスク容量**が必要です。
+| オプション | 意味 |
+|---|---|
+| `--dedup` | 同じ局面を 1 つにまとめる |
+| `--dedup-mode trimmed --dedup-trim 10` | まとめるときの評価値は、上下 10% ずつを除いた平均にする |
+| `--dedup-space winrate` | 平均は評価値のままではなく、勝率に直してから取る |
+| `--dedup-result-prior K` | 重複の多い局面ほど、実際の勝率を評価値に混ぜる (K はステップ 5 の値) |
+| `--dedup-scale S` | 評価値と勝率の換算に使う S (ステップ 3 の値) |
+| `--dedup-result sample` | 勝敗の欄は、重複したレコードから 1 つを無作為に選ぶ |
 
-> BulletOu は学習時にもシャッフルしますが、重複をまとめたいときや、全体をしっかり混ぜたいときに使います。
+- 一時ファイルを使うので、メモリより大きな PSV も処理できます。**入力の約 2 倍の空きディスク容量**が必要です。
+- `--dedup-result-prior` を使うと「BulletOu では λ=1.0 (勝敗項なし) を勧めます」と表示されます。
+  重複局面の評価値に試合の勝率がもう入っているので、勝敗を二重に使わないためです。
 
-### ステップ 6: 勝率の係数 S を推定する (`psv_fit_scale.py`)
+### ステップ 7: BulletOu で学習する
 
-評価値を勝率に直す式 `勝率 = 1 / (1 + exp(-評価値 / S))` の S を、データから推定します。
+まず、BulletOu で学習用・検証用の局面数を数えます。
 
 ```bat
-python C:\ShogiScripts\PsvTools\psv_fit_scale.py teacher_nomax.psv
+bulletou.exe --teacher train.psv --count-teacher
+bulletou.exe --teacher test.psv  --count-teacher
 ```
 
-表示された S は、BulletOu の `wrm_target_scaling` (教師側) などに使います。
-どのオプションに使うかは、スクリプト冒頭の説明 (`--help`) にまとめてあります。
+数えた局面数から、BulletOu の設定ファイル (JSON) の値を決めます。
+たとえば、1 回の学習 (エポック) で全局面をおよそ 1 回ずつ使い、それを N 個のスーパーバッチに分けるなら:
 
-### ステップ 7 (必要なら): 進行度学習用の .pack を作る (`psv_to_pack.py`)
+```
+positions_per_superbatch = (局面数 ÷ batch_size ÷ N を切り捨てた数) × batch_size
+superbatches             = N
+```
 
-BulletOu の progress-train (進行度 `progress.bin` の学習) には、対局単位の棋譜が必要です。
-**シャッフル前の** PSV から作ります。
+(例: `batch_size` が 16384 なら、局面数 ÷ 16384 ÷ N を切り捨てて 16384 を掛けます)
+
+ほかに、設定ファイルでは主に次を合わせます。
+
+| 設定 | 値 |
+|---|---|
+| 学習データ / 検証データ | `train.psv` / `test.psv` |
+| `wrm_target_scaling` | ステップ 3 の S |
+| λ (勝敗項の割合) | `--dedup-result-prior` を使ったときは 1.0 |
+
+設定ファイルができたら学習します。ログはファイルに残しておくと後で比べやすくなります。
 
 ```bat
-python C:\ShogiScripts\PsvTools\psv_to_pack.py teacher_nomax.psv -o teacher_nomax.pack
+bulletou --settings-file gen1-1.json > gen1-1-log.txt 2>&1
 ```
 
-(`yo_selfplay_psv.py` に `--pack-out` を付けて、生成と同時に作ることもできます)
+設定ファイルの書き方の詳細は、[BulletOu のドキュメント](https://github.com/yaneurao/BulletOu) を参照してください。
 
-### ステップ 8: BulletOu で学習する
+### ステップ 8 (追加): 局面を「静かな局面」に置き換える (やねうら王の `qsearch_psv`)
 
-作った `train.psv` (学習用) と `test.psv` (検証用) を使って、BulletOu で評価関数を学習します。
-学習の方法は [BulletOu の README](https://github.com/yaneurao/BulletOu) を参照してください。
+駒の取り合いの途中の局面は、評価関数にとって「その瞬間の駒の損得」と「本当の形勢」がずれていて、学習しにくい局面です。
+やねうら王の **`qsearch_psv`** コマンドは、PSV の各局面について静止探索 (駒の取り合いだけを読む探索) を行い、
+その読み筋の最後の局面 (取り合いが終わった静かな局面) に置き換えた PSV を書き出します。
 
-### ステップ 9: 強くなったか確かめる (`selfplay_match.py`)
+- 評価値と勝敗は元の値を使います (置き換えで手番が変わったときは、向きを合わせて符号を反転します)。
+- 指し手の欄は空 (0) になります。
+- 静止探索には、そのとき読み込んだ評価関数を使います。**ステップ 7 で学習した評価関数**を使うのがおすすめです。
+
+やねうら王を起動し、次のように 1 行ずつ入力します (USI のコマンドです)。
+
+```
+YaneuraOu.exe
+usi
+setoption name EvalDir value ステップ7で作った評価関数のフォルダ
+setoption name FV_SCALE value 24
+setoption name Threads value 8
+setoption name USI_Hash value 64
+isready
+qsearch_psv teacher_nomax.psv teacher_qs.psv
+qsearch_psv test_nomax.psv    test_qs_raw.psv
+qsearch_psv branch.psv        branch_qs.psv
+quit
+```
+
+- `isready` のあとでないと動きません。`Threads` の数だけ並列に処理します。
+- 評価関数に合った (同じアーキテクチャでビルドした) やねうら王の実行ファイルを使ってください。
+- `FV_SCALE` などは、その評価関数に合わせた値にします。
+
+置き換えると、**別々だった局面が同じ静かな局面に集まるので、重複がぐっと増えます**。
+そのため、K を推定し直してからシャッフルします。
+
+```bat
+python C:\ShogiScripts\PsvTools\psv_dup_stats.py teacher_qs.psv --out dup_main_qs.tsv ^
+  --min-count 10 --top 0 --scale S --memory-mib 12288 --estimate-prior
+
+python C:\ShogiScripts\PsvTools\psv_shuffle.py teacher_qs.psv branch_qs.psv -o train_qs.psv ^
+  --seed 7 --memory-mib 16384 ^
+  --dedup --dedup-mode trimmed --dedup-trim 10 --dedup-space winrate ^
+  --dedup-result-prior K --dedup-mate-conflict last --dedup-scale S --dedup-result sample
+
+python C:\ShogiScripts\PsvTools\psv_shuffle.py test_qs_raw.psv -o test_qs.psv ^
+  --seed 8 --memory-mib 16384 ^
+  --dedup --dedup-mode trimmed --dedup-trim 10 --dedup-space winrate ^
+  --dedup-result-prior K --dedup-mate-conflict last --dedup-scale S --dedup-result sample
+```
+
+K は、`teacher_qs.psv` で推定し直した値を使います。置き換え後は 2〜9 回の帯がとても大きくなり、「全体」の最適 K が `結果のみ` になることがあるので、10 回以上の帯の値を目安にします。
+そのあと、ステップ 7 と同じように局面数を数えて設定ファイルを直し、`train_qs.psv` / `test_qs.psv` で学習します。
+
+> **注意:** `qsearch_psv` の出力は、局面が置き換わっているので「対局の順に並んだ PSV」ではなくなっています。
+> `psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`psv_to_pack.py` は、
+> **置き換える前の PSV** (`teacher_nomax.psv` など) に使ってください。
+
+### ステップ 9 (追加): 進行度の分類器を作る (`psv_to_pack.py` → BulletOu `progress-train`)
+
+SFNN の LayerStack や入力で「対局の進み具合 (序盤・中盤・終盤)」を使うときは、
+進行度の分類器 `progress.bin` を先に学習しておきます。それには対局単位の棋譜 `.pack` が必要です。
+
+```bat
+rem シャッフル前・最大手数を除いた PSV から .pack を作る
+python C:\ShogiScripts\PsvTools\psv_to_pack.py teacher_nomax.psv -o teacher_nomax.pack --jobs 8
+
+rem BulletOu で進行度を学習する
+bulletou progress-train --teacher teacher_nomax.pack --output progress.bin --epochs 5 > progress-train-log.txt 2>&1
+```
+
+- 終局していない対局 (最大手数) を「終盤」として教えないように、`teacher_nomax.psv` から作ります。
+- できた `progress.bin` は、BulletOu の設定ファイルの `sfnn_progress_bin` に指定します。
+  アーキテクチャ名には、進行度を使う接尾辞 (例: `_progress8`。BulletOu パッチを使うなら `_l1progress8` なども) を付けます。
+
+> アーキテクチャや入力を変えて何通りか学習し、ステップ 10 で比べるときは、
+> 設定ファイルをコピーして `arch` や `tag` など必要な所だけ変え、ログのファイル名も分けておくと整理しやすくなります。
+
+### ステップ 10: 強くなったか確かめる (`selfplay_match.py`)
 
 新しい評価関数のやねうら王と、前の評価関数のやねうら王を対局させます。
 エンジンごとにフォルダを分け、それぞれの `eval\nn.bin` を置いておくのが簡単です。
@@ -368,27 +619,24 @@ python C:\ShogiScripts\PsvTools\selfplay_match.py ^
 - 開始局面ファイル (`--openings`) の各局面を、先後を入れ替えて 2 局ずつ指します。
 - `--sprt 0,10` を付けると、「強くなった/なっていない」がはっきりした時点で打ち切ります。
 
-強くなっていたら、新しい評価関数でステップ 1 に戻ります。これで 1 サイクルです。
+強くなっていたら、その評価関数を次の世代の教師エンジンにして、ステップ 0 に戻ります。
+基準エンジンは「ものさし」なので、ふつうは変えません (変えると、世代ごとに評価値の大きさがずれてしまいます)。
 
 ### その他の便利なスクリプト
 
 **棋譜を ShogiGUI で見る** (`kifujsonl_to_kif.py`)
 
 ```bat
-python C:\ShogiScripts\PsvTools\kifujsonl_to_kif.py teacher.jsonl -o kif
+python C:\ShogiScripts\PsvTools\kifujsonl_to_kif.py teacher.jsonl -o kif --encoding cp932
 rem → kif\game000000.kif, game000001.kif, ... ができる
 ```
 
-`--game 12` のように局番号を指定すると、その局だけを変換します。
-各手の対局時の評価値・解析値がコメントとして入ります。
+- `--encoding cp932` (Shift_JIS) で書くと、KIF を読むソフトの多くでそのまま開けます。
+- `--game 12` のように局番号を指定すると、その局だけを変換します。
+- 各手に、対局時の評価値・解析値・PSV に採用した値がコメントとして入ります。
 
-**重複局面を調べる** (`psv_dup_stats.py`)
+**開始局面ファイルを作る** (`psv_dup_stats.py --startpos-out`)
 
-```bat
-python C:\ShogiScripts\PsvTools\psv_dup_stats.py teacher.psv --out dup.tsv --top 100
-```
-
-同じ局面が多い順に一覧 (Excel で開ける TSV) を出します。
 `--startpos-out` で出したファイルは、`yo_selfplay_psv.py --startpos-file` の開始局面としてそのまま使えます。
 
 ---
@@ -401,6 +649,12 @@ venv を `activate` し忘れていないか確認してください。入れて
 **Q. cshogi を import すると Python が何も言わずに終了する / `Illegal instruction` になる**
 CPU が AVX2 に対応していない可能性があります。[4b](#4b-cshogi-を自分の-cpu-向けにビルドする-avx2-のない-cpu) の方法でビルドし直してください。
 
+**Q. `psv_check.py branch.psv` で「問題があります」と出る**
+正常です。枝分かれの PSV は対局のつながりがないので、対局の検査には当てはまりません。
+
+**Q. `psv_dup_stats.py` や `psv_shuffle.py` で「ハッシュの衝突があったので…」と出る**
+正常です。同じ局面をまとめるときに、念のため確実な方法でやり直しているだけで、結果は変わりません。
+
 **Q. `*.psv` のようなワイルドカードは使える?**
 コマンドプロンプトは `*` を展開しませんが、`psv_shuffle.py`・`psv_dup_stats.py`・`psv_fit_scale.py` はスクリプト側で展開します。
 ファイルが多いときは `dir /b /s *.psv > list.txt` で一覧を作り、`--input-list list.txt` で渡すこともできます。
@@ -411,12 +665,17 @@ CPU が AVX2 に対応していない可能性があります。[4b](#4b-cshogi-
 **Q. 出力ファイルがすでにあると止まる**
 上書きを防ぐためです。上書きしてよいときは `--force` を付けてください (`yo_selfplay_psv.py` の `--output` は常に追記です)。
 
-**Q. シャッフル済みの PSV に `psv_split.py` や `psv_drop_maxmoves.py` を使ってもいい?**
-使えません。これらは「同じ対局の局面が並んでいる」ことを前提にしています。
-順番は **生成 → 検査 → 最大手数の除去 → 分割 → シャッフル** です。
+**Q. どの順番でスクリプトを使えばいい?**
+「対局の順に並んでいる」ことが必要なスクリプト (`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`psv_to_pack.py`) は、
+シャッフルや `qsearch_psv` の**前**に使います。
+順番は **生成 → 検査 → 最大手数の除去 (→ 分割) → (qsearch_psv) → 重複の統計 → シャッフル** です。
 
 **Q. 生成中に PC が重い**
 `yo_selfplay_psv.py` に `--priority below-normal` を付けるか、`--workers` を減らしてください。
+
+**Q. ディスクがすぐいっぱいになる**
+本番の教師データは数 GB〜十数 GB になり、シャッフルの一時ファイルや `qsearch_psv` の出力でさらに増えます。
+使い終わった中間ファイル (`train_raw.psv` など) は、学習が済んだら消してかまいません。
 
 ---
 
