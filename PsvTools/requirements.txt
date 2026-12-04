@@ -1,0 +1,2 @@
+numpy
+# cshogi は CPU によって入れ方が違うので README の「セットアップ」を参照
