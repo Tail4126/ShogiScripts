@@ -1,0 +1,18 @@
+# 環境メモ (公開しない)
+env.txt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 生成したデータ (大きいのでコミットしない)
+*.psv
+*.jsonl
+*.pack
+*.bin
+*.kif
+*.csa
+*.log
+*.tsv
