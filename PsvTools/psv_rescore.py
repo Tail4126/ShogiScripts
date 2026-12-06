@@ -14,8 +14,9 @@ SearchTreeSampleRate の確率で SearchTreeSampleFile に書き出す。その�
   2. 選別   : 重複を除き (最初に出てきたレコードを残す)、--min-ply / --max-static などで絞り、
               --max-positions / --sample-rate で減らす (選び方は --seed で決まる)
   3. 探索   : 選んだ局面を やねうら王で 1 局面ずつ探索し (--nodes / --depth / --movetime)、
-              score に探索の評価値 (手番側視点)、move に最善手を入れて書き出す。
-              gamePly は元のまま、game_result は 0 のまま (下の「注意」)。
+              score に探索の評価値 (手番側視点。--score-rescale で換算できる)、move に最善手を入れて書き出す。
+              gamePly は元のまま。game_result は、--result-scale を付ければ評価値の勝率で引いた勝ち/負け、
+              付けなければ 0 (下の「注意」)。
 
 詰みの局面 (指し手がない) や、エンジンが resign / win を返した局面は書き出さない。
 詰みの評価値は yo_selfplay_psv.py と同じく やねうら王の内部表現 ±(32000 - 手数) で書く (--skip-mate-scores で除外)。
@@ -25,8 +26,15 @@ SearchTreeSampleRate の確率で SearchTreeSampleFile に書き出す。その�
 最初からやり直すときは --restart (--force でも同じ。出力ファイルがすでにあるときの上書きも、これを付ける)。
 
 注意
-  - game_result はすべて 0 (引き分け) なので、学習では勝敗を混ぜない設定 (BulletOu なら評価値だけを使う
-    lambda / wdl の設定) にするか、対局から作った教師と混ぜる割合に気をつけること。
+  - 探索木の局面には本当の勝敗がない。--result-scale S を付けると、yo_selfplay_psv.py の枝分かれ局面
+    (--branch-result-scale) と同じく、勝率 1 / (1 + exp(-評価値 / S)) で勝ち (1) / 負け (-1) を引いて入れる
+    (期待値が評価値の勝率と同じになるので、学習で勝敗を混ぜても、目標が勝率 50% の方に引っぱられない)。
+    S は学習の wrm_target_scaling (自己対局の教師で測った S-teacher。--score-rescale を使うなら換算後の値) にする。
+    引く乱数は局面と --seed で決まるので、--workers の数や再開によらず同じになる。
+    付けないと game_result はすべて 0 (引き分け) になるので、学習では勝敗を混ぜない設定にするか、
+    対局から作った教師と混ぜる割合に気をつけること。
+  - 自己対局の教師を yo_selfplay_psv.py --score-rescale S:S2 で換算しているなら、ここでも同じ
+    --score-rescale S:S2 を付けて尺度をそろえる (詰みと優等局面 / 劣等局面の値には掛けない)。
   - 64 局面ごとに isready を送り、エンジンの置換表と探索の履歴を消してから探索する (--isready-each-chunk、既定)。
     こうすると、--workers の数や途中で止めて再開したかどうかによらず、同じ入力と設定なら同じ結果になる。
     --no-isready-each-chunk にすると isready の分 (1 回数十ミリ秒) だけ速くなるが、置換表を局面のあいだで
@@ -41,6 +49,8 @@ SearchTreeSampleRate の確率で SearchTreeSampleFile に書き出す。その�
   psv_rescore.py sample.psv --output rescored.psv --engine YaneuraOu.exe --option EvalDir=eval --nodes 20000
   psv_rescore.py s1.psv s2.psv --output rescored.psv --engine YaneuraOu.exe --option EvalDir=eval ^
       --depth 8 --workers 4 --max-positions 2000000 --max-static 3000 --skip-in-check
+  psv_rescore.py tree.w*.psv --output tree_rescored.psv --engine YaneuraOu.exe --option EvalDir=eval ^
+      --depth 8 --score-rescale 499:524 --result-scale 524   (自己対局の教師と尺度・勝敗欄をそろえる)
 
 必要なもの: Python 3.15 (3.10 以降なら動く), numpy, cshogi
 """
@@ -54,6 +64,7 @@ import json
 import logging
 import math
 import os
+import random
 import sys
 import threading
 import time
@@ -408,7 +419,8 @@ class Worker:
             if res.score is None:
                 skip("no_score")
                 continue
-            value = res.score.to_value(cfg.score_unit)
+            raw = res.score.to_value(cfg.score_unit)
+            value = ysp.score_value(res.score, cfg.score_unit, cfg.score_factor)  # --score-rescale で換算した値
             if res.score.kind == "mate":
                 if cfg.skip_mate_scores:
                     skip("mate")
@@ -418,9 +430,14 @@ class Worker:
                 if cfg.max_abs_score is not None and abs(value) > cfg.max_abs_score:
                     skip("max_abs")
                     continue
-                out.pairs.append((int(r["score"]), value))
+                out.pairs.append((int(r["score"]), raw))  # 静的評価との比較は換算前の値で
+            result = 0
+            if cfg.result_scale is not None:
+                # 局面と --seed だけで決まる乱数 (--workers の数や再開によらず同じ勝敗になる)
+                key = hashlib.blake2b(sfen_bytes + cfg.seed.to_bytes(8, "little", signed=True), digest_size=8)
+                result = ysp.sample_result(value, cfg.result_scale, random.Random(int.from_bytes(key.digest())))
             m16 = cshogi.move16_to_psv(cshogi.move16(m))
-            parts.append(ysp.PSV_STRUCT.pack(sfen_bytes, value, m16, min(ply, 0xFFFF), 0, 0))
+            parts.append(ysp.PSV_STRUCT.pack(sfen_bytes, value, m16, min(ply, 0xFFFF), result, 0))
             out.written += 1
         out.data = b"".join(parts)
         return out
@@ -531,7 +548,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="評価値の単位 (yo_selfplay_psv.py と同じ。internal: やねうら王内部の値)")
     o.add_argument("--skip-mate-scores", action="store_true", help="詰みの評価値の局面を書き出さない")
     o.add_argument("--max-abs-score", type=int, default=None, metavar="V",
-                   help="探索の評価値の絶対値がこれを超える局面は書き出さない (詰みの評価値は --skip-mate-scores で)")
+                   help="探索の評価値の絶対値がこれを超える局面は書き出さない (詰みの評価値は --skip-mate-scores で)。"
+                        "--score-rescale を使うときは換算後の値で比べる")
+    o.add_argument("--score-rescale", type=ysp.parse_rescale, default=None, metavar="S:S2",
+                   help="探索の評価値を、勝率の係数 S の尺度から S2 の尺度に換算して書き出す (評価値 × S2 / S。"
+                        "詰みと優等局面 / 劣等局面の値はそのまま)。yo_selfplay_psv.py の --score-rescale と同じ値にする")
+    o.add_argument("--result-scale", type=float, default=None, metavar="S",
+                   help="game_result を、勝率 1 / (1 + exp(-評価値 / S)) で引いた勝ち (1) / 負け (-1) にする "
+                        "(詰みは符号で決める)。S は学習の wrm_target_scaling (--score-rescale 後の単位)。"
+                        "省略時は 0 (引き分け)")
     o.add_argument("--restart", "--force", dest="restart", action="store_true",
                    help="途中までの結果を捨てて最初からやり直す / 出力ファイルがすでにあれば上書きする")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -568,6 +593,12 @@ def main(argv: list[str] | None = None) -> int:
     if any(o.split("=", 1)[0].strip() == "Threads" for o in cfg.option):
         raise SystemExit("Threads は 1 に固定です (並列にするなら --workers でエンジンの数を増やしてください)")
     cfg.go_args = ysp.go_args(cfg.nodes, cfg.movetime, cfg.depth)
+    cfg.score_factor = cfg.score_rescale[1] / cfg.score_rescale[0] if cfg.score_rescale else 1.0
+    if cfg.result_scale is not None and not (cfg.result_scale > 0 and math.isfinite(cfg.result_scale)):
+        raise SystemExit("--result-scale は正の値を指定してください")
+    if cfg.result_scale is None:
+        log.warning("--result-scale がないので、game_result はすべて 0 (引き分け) になります。学習で勝敗を混ぜるなら、"
+                    "学習の wrm_target_scaling と同じ値を --result-scale に指定してください")
     # yo_selfplay_psv.py と同じ USI オプションの組み立て (MultiPV=1、定跡なし、など)。
     # Threads は 1。サンプリングの局面は手数が多いこともあるので、引き分けにする手数は既定で無制限 (0)。
     cfg.threads = 1
@@ -600,7 +631,9 @@ def main(argv: list[str] | None = None) -> int:
         "go": cfg.go_args, "engine": str(cfg.engine), "options": [list(x) for x in cfg.engine_opts],
         "isready_each_chunk": cfg.isready_each_chunk,
         "write": {"score_unit": cfg.score_unit, "skip_mate_scores": cfg.skip_mate_scores,
-                  "max_abs_score": cfg.max_abs_score, "skip_in_check": cfg.skip_in_check},
+                  "max_abs_score": cfg.max_abs_score, "skip_in_check": cfg.skip_in_check,
+                  "score_rescale": list(cfg.score_rescale) if cfg.score_rescale else None,
+                  "result_scale": cfg.result_scale},
         "done_chunks": 0, "output_bytes": 0, "stats": new_stats(),
     }
     if cfg.restart and prog_path.exists():
