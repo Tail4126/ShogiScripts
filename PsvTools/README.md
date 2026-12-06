@@ -41,6 +41,7 @@ Windows のコマンドプロンプトだけで回せるようにしています
 - **学習用と検証用に分ける** (同じ対局の局面が両方に入らないように)
 - **シャッフル**・**重複局面のまとめ** (重複の多い局面には実際の勝率を混ぜる。混ぜる割合 K の推定も)
 - 評価値を勝率に直すときの**係数 (スケール) を推定**する
+- やねうら王の探索木から集めた局面 (`ENABLE_SEARCH_TREE_SAMPLING`) を**探索し直して、評価値と最善手を入れ直す**
 - BulletOu の進行度学習で使う**対局単位の棋譜 (.pack)** を作る
 - 2 つのエンジンを対局させて**勝率・Elo・SPRT** を出す (新しい評価関数が強くなったかの確認)
 - 生成した棋譜を **ShogiGUI で読める KIF** に変換する
@@ -59,6 +60,7 @@ Windows のコマンドプロンプトだけで回せるようにしています
 | `psv_fit_scale.py` | 評価値と勝敗から、勝率の係数 S を推定する (BulletOu の `wrm_target_scaling` などに使う) | 不要 |
 | `psv_dup_stats.py` | 同じ局面がいくつあるか数え、多い順の一覧 (TSV) や開始局面ファイルを作る | 必要 |
 | `psv_to_pack.py` | シャッフル前の PSV から、対局単位の棋譜 `.pack` を作る (BulletOu の progress-train 用) | 必要 |
+| `psv_rescore.py` | やねうら王の探索木サンプリング (`ENABLE_SEARCH_TREE_SAMPLING`) の PSV を解析し、重複を除いて探索し直し、評価値と最善手を入れて書き出す。止めても続きから再開できる | 必要 |
 | `kifujsonl_to_kif.py` | 生成時の棋譜 (JSONL) を ShogiGUI 形式の KIF に変換する | 不要 |
 | `selfplay_match.py` | USI エンジンどうしを対局させ、勝率・Elo・SPRT を出す。棋譜は CSA で保存 | 必要 |
 
@@ -582,6 +584,72 @@ K は、`teacher_qs.psv` で推定し直した値を使います。置き換え�
 > `psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`psv_to_pack.py` は、
 > **置き換える前の PSV** (`teacher_nomax.psv` など) に使ってください。
 
+### ステップ 8b (追加): 探索木の局面を集めて評価値を入れ直す (`ENABLE_SEARCH_TREE_SAMPLING` → `psv_rescore.py`)
+
+自己対局の局面は「実際に指された手順」の局面だけですが、やねうら王が探索の途中で調べた局面 (探索木の局面) には、
+対局では現れにくい局面がたくさん含まれます。これを集めて教師データに加える方法です。
+
+**1. 探索木の局面を集める**
+
+やねうら王を `ENABLE_SEARCH_TREE_SAMPLING` 付きでビルドします (NNUE / SFNN の評価関数のビルドで使えます)。
+いつものビルドのコマンドに `EXTRA_CPPFLAGS=-DENABLE_SEARCH_TREE_SAMPLING` を足すだけです
+(やねうら王の `source` フォルダで、MSYS2 などのシェルから。`TARGET_CPU` や `YANEURAOU_EDITION` はいつもどおり)。
+
+```sh
+make -j normal TARGET_CPU=AVX2 YANEURAOU_EDITION=YANEURAOU_ENGINE_SFNN_... COMPILER=clang++ EXTRA_CPPFLAGS=-DENABLE_SEARCH_TREE_SAMPLING
+```
+
+このやねうら王は、USI オプションの `SearchTreeSampleFile` (書き出すファイル) と `SearchTreeSampleRate` (0〜1 の確率) を設定すると、
+探索中に評価関数を呼んだ局面を、その確率で PSV に追記します。たとえば `yo_selfplay_psv.py` で自己対局させながら集められます。
+
+```bat
+python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine sampling\YaneuraOu.exe ^
+  --option EvalDir=eval --option SearchTreeSampleFile=D:\work\tree.psv --option SearchTreeSampleRate=0.001 ^
+  --output teacher_tree_games.psv --games 1000 --workers 1 --threads 4 --play-nodes 100000
+```
+
+- `SearchTreeSampleFile` は**フルパスで**指定してください。相対パスだと、エンジンのフォルダからの位置になります
+  (`yo_selfplay_psv.py` はエンジンのフォルダを作業フォルダにして起動するため)。
+- 集まる局面の数は、だいたい「探索したノード数 × `SearchTreeSampleRate`」より少なめです (評価関数を呼ばないノードもあるため)。
+  ファイルはすぐ大きくなるので、Rate は小さめから試してください。
+- **1 つのファイルには 1 つのエンジン (プロセス) だけが書くようにしてください。**
+  エンジンの中のスレッドどうしは順番に書きますが、別々のプロセスが同じファイルに書くと、レコードが混ざって壊れることがあります。
+  `yo_selfplay_psv.py` なら `--workers 1` にして、並列にしたいときは `--threads` を増やします。
+- 書き出されるレコードの評価値は**探索なしの静的評価**で、指し手は空 (0)、勝敗は 0 (不明) です。
+  同じ局面がたくさん重複し、駒の取り合いの途中の局面も多いので、そのままでは教師データに向きません。
+
+**2. 調べて、探索し直す** (`psv_rescore.py`)
+
+まず中身を調べます (重複・手数・静的評価の分布・王手の局面の割合などを表示します)。
+
+```bat
+python C:\ShogiScripts\PsvTools\psv_rescore.py tree.psv --analyze-only
+```
+
+次に、重複を除いた局面を 1 つずつ探索し直し、評価値に探索の値、指し手に最善手を入れて書き出します。
+
+```bat
+python C:\ShogiScripts\PsvTools\psv_rescore.py tree.psv --output tree_rescored.psv ^
+  --engine teacher\YaneuraOu.exe --option EvalDir=eval --option FV_SCALE=24 ^
+  --nodes 20000 --workers 4 --max-static 3000 --skip-mate-scores --priority below-normal
+```
+
+- 探索し直すエンジンは、サンプリング用でなくてかまいません (ふつうは教師エンジン)。エンジンは `--workers` の数だけ、それぞれ `Threads=1` で動きます。
+- 探索の量は `--nodes` / `--depth` / `--movetime` のどれかで指定します。
+- 勝負のついた局面は `--max-static` (静的評価の大きさで、探索する前に除く)、`--skip-mate-scores` (詰みの評価値の局面を除く)、
+  `--max-abs-score` (探索の評価値の大きさで除く) で減らせます。探索木の局面は一方的なものが多いので、どれかを使うのがおすすめです。
+- 局面が多すぎるときは `--max-positions` / `--sample-rate` でランダムに減らせます。
+- **途中で止めても (Ctrl+C)、同じコマンドをもう一度実行すれば続きから再開します。** 最初からやり直すときは `--force` を付けます。
+- 64 局面ごとにエンジンの置換表を消してから探索するので、`--workers` の数や途中で止めたかどうかによらず、同じ入力と設定なら同じ結果になります
+  (`--no-isready-each-chunk` で消さないようにすると少し速くなりますが、結果が少し揺れます)。
+
+**3. 学習に混ぜる**
+
+- 出力の**勝敗はすべて 0 (引き分け)** です。学習では勝敗の項を使わない設定にするか、自己対局の教師と混ぜる割合に気をつけてください。
+- 出力の局面は対局の順に並んでいないので、`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`psv_to_pack.py` には使いません。
+  学習用と検証用に分けるときは、集める段階で別々のファイルに書いておくのが簡単です。
+- ほかの教師データと一緒に、ステップ 6 の `psv_shuffle.py` でまとめてシャッフルできます。
+
 ### ステップ 9 (追加): 進行度の分類器を作る (`psv_to_pack.py` → BulletOu `progress-train`)
 
 SFNN の LayerStack や入力で「対局の進み具合 (序盤・中盤・終盤)」を使うときは、
@@ -651,6 +719,7 @@ CPU が AVX2 に対応していない可能性があります。[4b](#4b-cshogi-
 
 **Q. `psv_check.py branch.psv` で「問題があります」と出る**
 正常です。枝分かれの PSV は対局のつながりがないので、対局の検査には当てはまりません。
+`psv_rescore.py` の出力も同じです (「指し手を指した局面が次のレコードの局面と違う」が出ます)。どちらも `--fix` は使わないでください。
 
 **Q. `psv_dup_stats.py` や `psv_shuffle.py` で「ハッシュの衝突があったので…」と出る**
 正常です。同じ局面をまとめるときに、念のため確実な方法でやり直しているだけで、結果は変わりません。
@@ -671,7 +740,7 @@ CPU が AVX2 に対応していない可能性があります。[4b](#4b-cshogi-
 順番は **生成 → 検査 → 最大手数の除去 (→ 分割) → (qsearch_psv) → 重複の統計 → シャッフル** です。
 
 **Q. 生成中に PC が重い**
-`yo_selfplay_psv.py` に `--priority below-normal` を付けるか、`--workers` を減らしてください。
+`yo_selfplay_psv.py` (や `psv_rescore.py`) に `--priority below-normal` を付けるか、`--workers` を減らしてください。
 
 **Q. ディスクがすぐいっぱいになる**
 本番の教師データは数 GB〜十数 GB になり、シャッフルの一時ファイルや `qsearch_psv` の出力でさらに増えます。
