@@ -43,6 +43,16 @@ usinewgame は何もしないので、その場合は置換表も探索の履歴
 今のやねうら王は info の行に必ず multipv 1 を付けて出力する (評価値の読み取りはそのままで対応している)。
 --priority below-normal にすると、生成中に PC で他の作業をしても重くなりにくい。
 
+探索木の局面の収集 (ENABLE_SEARCH_TREE_SAMPLING 付きでビルドしたやねうら王)
+    --option SearchTreeSampleFile=D:\\work\\tree.psv --option SearchTreeSampleRate=0.001 のように指定すると、
+    エンジンのプロセスごとに別のファイルに書き出す (tree.w00.psv, tree.w01.psv, ... 先手用・後手用で別々の
+    エンジンなら tree.w00b.psv / tree.w00w.psv)。やねうら王は同じプロセスのスレッドどうしでしか書き込みの
+    順番を守らないので、複数のプロセスが 1 つのファイルに書くとレコードが混ざって壊れることがあるため。
+    相対パスは本スクリプトを実行したフォルダから見た位置 (エンジンのフォルダではない)。
+    エンジンを起動する (異常終了やタイムアウトで起動し直す) たびに、そのファイルの末尾の書きかけのレコード
+    (40 バイトに足りない部分) を切り落とすので、強制終了したあとも続けて追記できる。
+    集めた局面は psv_rescore.py tree.w*.psv で探索し直す。
+
 必要なもの: Python 3.15 (3.10 以降なら動く)。cshogi (``pip install cshogi``) が入っていれば盤面処理に自動で使う
 (合法手・千日手・PackedSfen の処理が約 50 倍速い)。入っていなければ標準ライブラリだけの純 Python 実装で動く。
 PyPI の cshogi は AVX2 前提でビルドされているので、AVX2 のない CPU (Sandy Bridge など) では
@@ -292,9 +302,20 @@ class UsiEngine:
         self._stdin = self.proc.stdin
         _WATCHDOG.add(self)
 
+        self.usi_options: set[str] = set()  # usi に対してエンジンが返したオプション名
         try:
             self.send("usi")
-            self.wait_for("usiok", timeout=60)
+            self.deadline = time.monotonic() + 60
+            try:
+                while True:
+                    toks = self._read().split()
+                    if toks[:1] == ["usiok"]:
+                        break
+                    if toks[:2] == ["option", "name"] and len(toks) >= 3:
+                        end = toks.index("type") if "type" in toks else len(toks)
+                        self.usi_options.add(" ".join(toks[2:end]))
+            finally:
+                self.deadline = None
             for k, v in options:
                 self.send(f"setoption name {k} value {v}")
         except EngineError:
@@ -332,7 +353,10 @@ class UsiEngine:
         if self.io_log:
             self.io_log.write(f"[{self.name}] < {line}\n")
         self.recent.append(line)
-        if "Error" in line and (line.startswith("info string") or line.startswith("Error")):
+        # 探索木の局面の収集のメッセージ (ファイルを開けない・書けない、Rate が不正) は "Error" を含まないが、
+        # 見落とすと黙って何も集まらないので表示する
+        if ("Error" in line and (line.startswith("info string") or line.startswith("Error"))) or \
+                (line.startswith("info string") and "SearchTreeSample" in line):
             with _WARNED_LOCK:
                 first = line not in _WARNED
                 _WARNED.add(line)
@@ -490,6 +514,60 @@ class UsiEngine:
                 pass
 
 
+# 探索木の局面の収集 (ENABLE_SEARCH_TREE_SAMPLING 付きのやねうら王) の USI オプション
+SAMPLE_FILE_OPT = "SearchTreeSampleFile"
+SAMPLE_RATE_OPT = "SearchTreeSampleRate"
+SAMPLE_RECORD = 40
+
+
+def sample_file_of(sp: "EngineSpec") -> Path | None:
+    """その設定のエンジンが探索木の局面を書き出すファイル (指定がなければ None)。"""
+    v = dict(sp.options).get(SAMPLE_FILE_OPT, "")
+    return Path(v) if v else None
+
+
+def per_process_sample_spec(sp: "EngineSpec", wid: int, tag: str) -> tuple["EngineSpec", Path | None]:
+    """SearchTreeSampleFile を、エンジンのプロセスごとのファイル名 (tree.w00.psv など) に変えた設定を返す。"""
+    base = sample_file_of(sp)
+    if base is None:
+        return sp, None
+    path = base.with_name(f"{base.stem}.w{wid:02d}{tag}{base.suffix}")
+    opts = tuple((k, str(path) if k == SAMPLE_FILE_OPT else v) for k, v in sp.options)
+    return EngineSpec(sp.path, sp.cwd, opts), path
+
+
+def repair_sample_tail(path: Path, name: str) -> None:
+    """探索木の局面のファイルの末尾の書きかけのレコードを切り落とす。
+
+    エンジンを探索中に強制終了すると、40 バイトに足りないレコードが末尾に残ることがある。
+    そのまま追記すると、それ以降のレコードがすべてずれるので、エンジンを起動する前に切り落とす
+    (このファイルに書くのは、このワーカーのこのエンジンだけなので、切り落としても安全)。"""
+    if not path.is_file():  # まだない (フォルダなどで開けないときは、エンジンがメッセージを出す)
+        return
+    size = path.stat().st_size
+    extra = size % SAMPLE_RECORD
+    if extra:
+        with open(path, "r+b") as f:
+            f.truncate(size - extra)
+        log.warning("[%s] %s の末尾の書きかけのレコード %d バイトを切り落としました", name, path, extra)
+
+
+def start_sampling_engine(sp: "EngineSpec", wid: int, tag: str, cfg: argparse.Namespace,
+                          io_log: IO[str] | None) -> "UsiEngine":
+    """1 つのエンジンを起動する。探索木の局面を集めるなら、プロセスごとのファイルにして末尾を直してから。"""
+    name = f"w{wid}{tag}"
+    sp, sample_path = per_process_sample_spec(sp, wid, tag)
+    if sample_path is not None:
+        repair_sample_tail(sample_path, name)
+    e = UsiEngine(sp.path, sp.cwd, list(sp.options), name, io_log, cfg.go_timeout, cfg.prefer_exact,
+                  cfg.priority_flags)
+    if sample_path is not None and SAMPLE_FILE_OPT not in e.usi_options:
+        e.quit(force=True)
+        raise EngineError(f"[{name}] {sp.path} には USI オプション {SAMPLE_FILE_OPT} がありません。"
+                          "ENABLE_SEARCH_TREE_SAMPLING 付きでビルドしたやねうら王 (NNUE / SFNN 版) を使ってください")
+    return e
+
+
 @dataclass(frozen=True, slots=True)
 class EngineSpec:
     """1 つのエンジンの起動設定。先手用と後手用が同じなら 1 プロセスを共有する。"""
@@ -511,16 +589,12 @@ def unique_engines(engines: Engines) -> list[UsiEngine]:
 def start_engines(cfg: argparse.Namespace, wid: int, io_log: IO[str] | None) -> Engines:
     specs: dict[int, EngineSpec] = cfg.engine_specs
     if not cfg.separate_engines:
-        sp = specs[BLACK]
-        e = UsiEngine(sp.path, sp.cwd, list(sp.options), f"w{wid}", io_log, cfg.go_timeout, cfg.prefer_exact,
-                      cfg.priority_flags)
+        e = start_sampling_engine(specs[BLACK], wid, "", cfg, io_log)
         return {BLACK: e, WHITE: e}
     engines: Engines = {}
     try:
         for side, tag in ((BLACK, "b"), (WHITE, "w")):
-            sp = specs[side]
-            engines[side] = UsiEngine(sp.path, sp.cwd, list(sp.options), f"w{wid}{tag}", io_log,
-                                      cfg.go_timeout, cfg.prefer_exact, cfg.priority_flags)
+            engines[side] = start_sampling_engine(specs[side], wid, tag, cfg, io_log)
     except EngineError:
         quit_engines(engines, force=True)
         raise
@@ -2437,9 +2511,46 @@ def resolve_engine_specs(cfg: argparse.Namespace) -> dict[int, EngineSpec]:
         if not path.exists():
             raise SystemExit(f"{ja}エンジンが見つかりません: {path}")
         cwd = (getattr(cfg, f"engine_cwd_{name}") or cfg.engine_cwd or path.parent).resolve()
-        opts = tuple(engine_options(cfg, getattr(cfg, f"option_{name}")))
-        specs[side] = EngineSpec(path, cwd, opts)
+        opts = engine_options(cfg, getattr(cfg, f"option_{name}"))
+        # 探索木の局面のファイルの相対パスは、本スクリプトを実行したフォルダから見た位置にする
+        # (そのまま渡すとエンジンの作業フォルダから見た位置になる)
+        opts = [(k, str(Path(v).resolve()) if k == SAMPLE_FILE_OPT and v else v) for k, v in opts]
+        specs[side] = EngineSpec(path, cwd, tuple(opts))
     return specs
+
+
+def check_sampling(cfg: argparse.Namespace) -> list[Path]:
+    """探索木の局面の収集の指定を確かめ、書き出すファイルの元の名前 (tree.psv など) を返す。"""
+    bases = []
+    sides = ((BLACK, "先手用"), (WHITE, "後手用")) if cfg.separate_engines else ((BLACK, ""),)
+    for side, ja in sides:
+        sp = cfg.engine_specs[side]
+        base = sample_file_of(sp)
+        if base is None:
+            continue
+        if not base.parent.is_dir():
+            raise SystemExit(f"{SAMPLE_FILE_OPT} のフォルダがありません: {base.parent}")
+        if base.resolve() in {cfg.output.resolve(), *( [cfg.output_branch.resolve()] if cfg.output_branch else [])}:
+            raise SystemExit(f"{SAMPLE_FILE_OPT} に --output / --output-branch と同じファイルは指定できません")
+        rate = dict(sp.options).get(SAMPLE_RATE_OPT, "0")
+        try:
+            ok = 0.0 < float(rate) <= 1.0
+        except ValueError:
+            ok = False
+        if not ok:
+            log.warning("%sエンジンの %s が %r なので、探索木の局面は集まりません (0 より大きく 1 以下を指定してください)",
+                        ja, SAMPLE_RATE_OPT, rate)
+        if base not in bases:
+            bases.append(base)
+    return bases
+
+
+def sample_files(bases: list[Path]) -> list[Path]:
+    """プロセスごとのファイル (tree.w00.psv など。前回までの実行で書いたものも含む)。"""
+    out: list[Path] = []
+    for b in bases:
+        out += sorted(p for p in b.parent.glob(f"{b.stem}.w*{b.suffix}") if p.is_file())
+    return out
 
 
 def worker_main(wid: int, shared: Shared, start_lines: list[str]) -> None:
@@ -2842,6 +2953,13 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--analysis-passes は 0 以上を指定してください")
     cfg.engine_specs = resolve_engine_specs(cfg)
     cfg.separate_engines = cfg.engine_specs[BLACK] != cfg.engine_specs[WHITE]
+    sample_bases = check_sampling(cfg)
+    if sample_bases:
+        # 例として、1 つ目のワーカーのエンジンが書くファイル名を表示する
+        sides = [(BLACK, "b"), (WHITE, "w")] if cfg.separate_engines else [(BLACK, "")]
+        ex = [per_process_sample_spec(cfg.engine_specs[side], 0, tag)[1] for side, tag in sides]
+        log.info("探索木の局面は、エンジンのプロセスごとのファイルに追記します: %s など",
+                 ", ".join(str(x) for x in ex if x is not None))
 
     if cfg.swap_colors and not cfg.separate_engines:
         log.warning("先手・後手が同じエンジンなので --swap-colors は意味がありません (無視します)")
@@ -3032,6 +3150,11 @@ def main(argv: list[str] | None = None) -> int:
                      (("タイムアウト", shared.timeouts), ("エンジンの異常", shared.engine_errors)) if n))
     if cfg.output_branch:
         log.info("%s → %s", shared.branch_summary(), cfg.output_branch)
+    if sample_bases:
+        files = sample_files(sample_bases)
+        n = sum(p.stat().st_size // SAMPLE_RECORD for p in files)
+        log.info("探索木の局面: %d ファイル, %d 局面 (前回までの分も含む) → %s", len(files), n,
+                 ", ".join(str(b.with_name(f"{b.stem}.w*{b.suffix}")) for b in sample_bases))
     if shared.unconfirmed_skipped:
         log.info("評価値の候補がすべて確定しない詰みだったため書き出さなかった局面: %d", shared.unconfirmed_skipped)
     if shared.opening_games:

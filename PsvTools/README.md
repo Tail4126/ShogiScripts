@@ -605,16 +605,25 @@ make -j normal TARGET_CPU=AVX2 YANEURAOU_EDITION=YANEURAOU_ENGINE_SFNN_... COMPI
 ```bat
 python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine sampling\YaneuraOu.exe ^
   --option EvalDir=eval --option SearchTreeSampleFile=D:\work\tree.psv --option SearchTreeSampleRate=0.001 ^
-  --output teacher_tree_games.psv --games 1000 --workers 1 --threads 4 --play-nodes 100000
+  --output teacher_tree_games.psv --games 1000 --workers 4 --threads 1 --play-nodes 100000
 ```
 
-- `SearchTreeSampleFile` は**フルパスで**指定してください。相対パスだと、エンジンのフォルダからの位置になります
-  (`yo_selfplay_psv.py` はエンジンのフォルダを作業フォルダにして起動するため)。
+- **`yo_selfplay_psv.py` は、エンジンのプロセスごとに別のファイルに書かせます。**
+  上の例なら `D:\work\tree.w00.psv`・`tree.w01.psv`・`tree.w02.psv`・`tree.w03.psv` ができます
+  (`tree.psv` そのものはできません)。先手用と後手用で別のエンジンや別のオプションにしたときは、
+  `tree.w00b.psv` (先手用)・`tree.w00w.psv` (後手用) のように分かれます。
+  別々のプロセスが同じファイルに書くとレコードが混ざって壊れることがあるためで、こうしておけば `--workers` をいくつにしてもかまいません。
+- `SearchTreeSampleFile` の相対パスは、`yo_selfplay_psv.py` を実行したフォルダから見た位置になります
+  (エンジンのフォルダではありません)。フォルダは先に作っておいてください。
+- エンジンを起動するたびに、そのファイルの末尾の書きかけのレコード (強制終了したときなどに残る、40 バイトに足りない部分) を
+  切り落としてから追記するので、`Ctrl+C` で止めたあと同じコマンドで続けてもかまいません。
+  終了時に「探索木の局面: 4 ファイル, 123456 局面」のように、それまでに集まった数を表示します。
+- `SearchTreeSampleFile` のない (`ENABLE_SEARCH_TREE_SAMPLING` なしでビルドした) やねうら王を指定すると、エラーで止まります。
+  `SearchTreeSampleRate` を指定し忘れると (0 のままだと何も集まらないので) 警告が出ます。
 - 集まる局面の数は、だいたい「探索したノード数 × `SearchTreeSampleRate`」より少なめです (評価関数を呼ばないノードもあるため)。
   ファイルはすぐ大きくなるので、Rate は小さめから試してください。
-- **1 つのファイルには 1 つのエンジン (プロセス) だけが書くようにしてください。**
-  エンジンの中のスレッドどうしは順番に書きますが、別々のプロセスが同じファイルに書くと、レコードが混ざって壊れることがあります。
-  `yo_selfplay_psv.py` なら `--workers 1` にして、並列にしたいときは `--threads` を増やします。
+- やねうら王を手で (将棋所や ShogiGUI などで) 動かすときは、プロセスごとのファイル分けは行われません。
+  同じファイルを 2 つ以上のエンジンで同時に使わないでください。
 - 書き出されるレコードの評価値は**探索なしの静的評価**で、指し手は空 (0)、勝敗は 0 (不明) です。
   同じ局面がたくさん重複し、駒の取り合いの途中の局面も多いので、そのままでは教師データに向きません。
 
@@ -623,13 +632,15 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine sampling\YaneuraOu.e
 まず中身を調べます (重複・手数・静的評価の分布・王手の局面の割合などを表示します)。
 
 ```bat
-python C:\ShogiScripts\PsvTools\psv_rescore.py tree.psv --analyze-only
+python C:\ShogiScripts\PsvTools\psv_rescore.py D:\work\tree.w*.psv --analyze-only
 ```
+
+- 入力のファイルはいくつでも並べられ、`tree.w*.psv` のようなワイルドカードも使えます (まとめて 1 つの入力として扱い、ファイルをまたいだ重複も除きます)。
 
 次に、重複を除いた局面を 1 つずつ探索し直し、評価値に探索の値、指し手に最善手を入れて書き出します。
 
 ```bat
-python C:\ShogiScripts\PsvTools\psv_rescore.py tree.psv --output tree_rescored.psv ^
+python C:\ShogiScripts\PsvTools\psv_rescore.py D:\work\tree.w*.psv --output tree_rescored.psv ^
   --engine teacher\YaneuraOu.exe --option EvalDir=eval --option FV_SCALE=24 ^
   --nodes 20000 --workers 4 --max-static 3000 --skip-mate-scores --priority below-normal
 ```
@@ -647,7 +658,9 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py tree.psv --output tree_rescored.p
 
 - 出力の**勝敗はすべて 0 (引き分け)** です。学習では勝敗の項を使わない設定にするか、自己対局の教師と混ぜる割合に気をつけてください。
 - 出力の局面は対局の順に並んでいないので、`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`psv_to_pack.py` には使いません。
-  学習用と検証用に分けるときは、集める段階で別々のファイルに書いておくのが簡単です。
+  学習用と検証用に分けるときは、集める段階で別々のファイルに書いておくのが簡単です
+  (たとえば `tree.w00.psv` だけを検証用にして、学習用は `tree.w0[1-9].psv` で探索し直すなど。
+  ただし同じ局面が両方に入ることはあります)。
 - ほかの教師データと一緒に、ステップ 6 の `psv_shuffle.py` でまとめてシャッフルできます。
 
 ### ステップ 9 (追加): 進行度の分類器を作る (`psv_to_pack.py` → BulletOu `progress-train`)
