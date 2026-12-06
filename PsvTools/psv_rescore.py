@@ -36,6 +36,7 @@ SearchTreeSampleRate の確率で SearchTreeSampleFile に書き出す。その�
   - yo_selfplay_psv.py と同じフォルダに置いて実行する (エンジンの操作と評価値の読み取りを使い回す)。
 
 使い方
+  psv_rescore.py tree.w*.psv --analyze-only   (yo_selfplay_psv.py が書いたプロセスごとのファイルをまとめて)
   psv_rescore.py sample.psv --analyze-only
   psv_rescore.py sample.psv --output rescored.psv --engine YaneuraOu.exe --option EvalDir=eval --nodes 20000
   psv_rescore.py s1.psv s2.psv --output rescored.psv --engine YaneuraOu.exe --option EvalDir=eval ^
@@ -47,6 +48,7 @@ SearchTreeSampleRate の確率で SearchTreeSampleFile に書き出す。その�
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import logging
@@ -125,6 +127,20 @@ class Inputs:
 
     def signature(self) -> list:
         return [[str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns] for p in self.paths]
+
+
+def expand_inputs(paths: list[Path]) -> list[Path]:
+    """Windows のコマンドプロンプトは tree.w*.psv を展開しないので、ワイルドカードはここで展開する。"""
+    out: list[Path] = []
+    for p in paths:
+        if not p.exists() and any(ch in str(p) for ch in "*?["):
+            matched = sorted(glob.glob(str(p)))
+            if not matched:
+                raise SystemExit(f"一致するファイルがありません: {p}")
+            out += [Path(m) for m in matched]
+        else:
+            out.append(p)
+    return out
 
 
 def open_inputs(paths: list[Path]) -> Inputs:
@@ -471,7 +487,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="ENABLE_SEARCH_TREE_SAMPLING の PSV を解析し、探索し直した評価値と最善手を入れて書き出す",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("inputs", type=Path, nargs="+", help="SearchTreeSampleFile の PSV (いくつでも)")
+    p.add_argument("inputs", type=Path, nargs="+",
+                   help="SearchTreeSampleFile の PSV (いくつでも。tree.w*.psv のようなワイルドカードも使える)")
     p.add_argument("--output", type=Path, help="出力 PSV")
     p.add_argument("--analyze-only", action="store_true", help="解析だけして終わる")
     p.add_argument("--check-sample", type=int, default=20000, metavar="N",
@@ -525,6 +542,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if cfg.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    cfg.inputs = expand_inputs(cfg.inputs)
     inp = open_inputs(cfg.inputs)
     analyze(inp, cfg.check_sample, cfg.seed)
     if cfg.analyze_only:
