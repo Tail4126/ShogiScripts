@@ -621,7 +621,11 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine sampling\YaneuraOu.e
 - `SearchTreeSampleFile` のない (`ENABLE_SEARCH_TREE_SAMPLING` なしでビルドした) やねうら王を指定すると、エラーで止まります。
   `SearchTreeSampleRate` を指定し忘れると (0 のままだと何も集まらないので) 警告が出ます。
 - 集まる局面の数は、だいたい「探索したノード数 × `SearchTreeSampleRate`」より少なめです (評価関数を呼ばないノードもあるため)。
-  ファイルはすぐ大きくなるので、Rate は小さめから試してください。
+  **ファイルはとても大きくなります。** 対局 depth 5・解析 depth 8 (枝分かれあり) で試したところ、Rate 0.001 で
+  本筋の教師 1 局面あたり 50 局面ほど (1 局あたり 7000 局面ほど、約 0.3 MB) 集まりました。
+  まず `--games 1000` くらいで試し、終了時の「探索木の局面: … 局面」から、本番の局数での量を見積もって Rate を決めてください
+  (例: 1 局あたり 7000 局面 @0.001 で、200 万局から 1 億局面ほしいなら 0.001 × 1億 ÷ (7000 × 200万) ≈ 0.000007)。
+  `0.000007` のような小さい値や `7e-6` の書き方も使えます。
 - やねうら王を手で (将棋所や ShogiGUI などで) 動かすときは、プロセスごとのファイル分けは行われません。
   同じファイルを 2 つ以上のエンジンで同時に使わないでください。
 - 書き出されるレコードの評価値は**探索なしの静的評価**で、指し手は空 (0)、勝敗は 0 (不明) です。
@@ -642,10 +646,14 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py D:\work\tree.w*.psv --analyze-onl
 ```bat
 python C:\ShogiScripts\PsvTools\psv_rescore.py D:\work\tree.w*.psv --output tree_rescored.psv ^
   --engine teacher\YaneuraOu.exe --option EvalDir=eval --option FV_SCALE=24 ^
-  --nodes 20000 --workers 4 --max-static 3000 --skip-mate-scores --priority below-normal
+  --depth 8 --workers 4 --max-static 3000 --score-rescale 499:524 --result-scale 524 --priority below-normal
 ```
 
 - 探索し直すエンジンは、サンプリング用でなくてかまいません (ふつうは教師エンジン)。エンジンは `--workers` の数だけ、それぞれ `Threads=1` で動きます。
+- **自己対局の教師と尺度・勝敗欄をそろえる:** 自己対局で `--score-rescale 499:524` のように換算しているなら、ここでも同じ
+  `--score-rescale 499:524` を付けます。また `--result-scale 524` (学習の `wrm_target_scaling`) を付けると、勝敗欄に
+  評価値の勝率で引いた勝ち/負けが入ります (`--branch-result-scale` の枝分かれ局面と同じ考え方)。
+  付けないと勝敗欄はすべて 0 (引き分け) になり、学習で勝敗を混ぜると目標が勝率 50% の方に引っぱられます。
 - 探索の量は `--nodes` / `--depth` / `--movetime` のどれかで指定します。
 - 勝負のついた局面は `--max-static` (静的評価の大きさで、探索する前に除く)、`--skip-mate-scores` (詰みの評価値の局面を除く)、
   `--max-abs-score` (探索の評価値の大きさで除く) で減らせます。探索木の局面は一方的なものが多いので、どれかを使うのがおすすめです。
@@ -656,7 +664,7 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py D:\work\tree.w*.psv --output tree
 
 **3. 学習に混ぜる**
 
-- 出力の**勝敗はすべて 0 (引き分け)** です。学習では勝敗の項を使わない設定にするか、自己対局の教師と混ぜる割合に気をつけてください。
+- `--result-scale` を付けなかったときは、出力の**勝敗はすべて 0 (引き分け)** です。学習では勝敗の項を使わない設定にするか、自己対局の教師と混ぜる割合に気をつけてください。
 - 出力の局面は対局の順に並んでいないので、`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`psv_to_pack.py` には使いません。
   学習用と検証用に分けるときは、集める段階で別々のファイルに書いておくのが簡単です
   (たとえば `tree.w00.psv` だけを検証用にして、学習用は `tree.w0[1-9].psv` で探索し直すなど。
