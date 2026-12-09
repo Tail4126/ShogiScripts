@@ -39,6 +39,7 @@ Windows のコマンドプロンプトだけで回せるようにしています
 - 作った教師データが**壊れていないか検査**し、壊れた対局を取り除く
 - **最大手数で終わった引き分け**の対局を取り除く
 - **学習用と検証用に分ける** (同じ対局の局面が両方に入らないように)
+- 検証用のデータから、**学習用のデータに出てくる局面を取り除く** (学習で見たことのない局面だけで測るため)
 - **シャッフル**・**重複局面のまとめ** (重複の多い局面には実際の勝率を混ぜる。混ぜる割合 K の推定も)
 - 評価値を勝率に直すときの**係数 (スケール) を推定**する
 - やねうら王の探索木から集めた局面 (`ENABLE_SEARCH_TREE_SAMPLING`) を**探索し直して、評価値と最善手を入れ直す**
@@ -56,6 +57,7 @@ Windows のコマンドプロンプトだけで回せるようにしています
 | `psv_check.py` | PSV (と棋譜 JSONL) が正常か調べ、何局分あるか数える。`--fix` で壊れた対局を取り除いたファイルを作る | 局面の検査に必要 |
 | `psv_drop_maxmoves.py` | 最大手数で引き分けになった対局を取り除く (千日手は残す) | 不要 |
 | `psv_split.py` | 対局の切れ目で学習用と検証用に分ける (または K 個に分ける) | 不要 |
+| `psv_exclude.py` | 検証用の PSV から、学習用の PSV に出てくる局面 (盤面・持ち駒・手番が同じ局面) を取り除く。学習用が何 GB あってもメモリはわずか | 不要 |
 | `psv_shuffle.py` | PSV を 1 本にまとめてシャッフルする。`--dedup` で同じ局面をまとめる。メモリより大きなファイルも扱える | 不要 |
 | `psv_fit_scale.py` | 評価値と勝敗から、勝率の係数 S を推定する (BulletOu の `wrm_target_scaling` などに使う) | 不要 |
 | `psv_dup_stats.py` | 同じ局面がいくつあるか数え、多い順の一覧 (TSV) や開始局面ファイルを作る | 必要 |
@@ -285,7 +287,7 @@ flowchart TD
     B --> C["3. S の確認<br>psv_fit_scale"]
     C --> D["4. 最大手数の対局を除く<br>psv_drop_maxmoves"]
     D --> E["5. 重複の統計と K の推定<br>psv_dup_stats --estimate-prior"]
-    E --> F["6. 結合・重複のまとめ・シャッフル<br>psv_shuffle --dedup"]
+    E --> F["6. 結合・重複のまとめ・シャッフル<br>psv_shuffle --dedup<br>検証用は psv_exclude のあと"]
     F --> G["7. BulletOu で学習<br>nn.bin"]
     G --> Q["8. qsearch_psv で局面を静かな局面に置き換え<br>やねうら王のコマンド"]
     Q --> E2["psv_dup_stats → psv_shuffle"] --> G2["もう一度学習"]
@@ -469,13 +471,30 @@ python C:\ShogiScripts\PsvTools\psv_dup_stats.py teacher_nomax.psv --out dup_mai
 学習用は本筋 (`teacher_nomax.psv`) と枝分かれ (`branch.psv`) を 1 本にまとめ、
 重複局面をまとめてからシャッフルします。検証用も同じ設定で作ります (seed は別にします)。
 
+検証用は、先に**学習用に出てくる局面を取り除いて** (`psv_exclude.py`) からシャッフルします。
+検証用と学習用は同じ設定で生成するので、平手の初期局面や序盤の局面など、同じ局面がかなり入っています。
+それらを除くと、検証の損失が「学習で見たことのない局面でどれだけ当たるか」だけになり、過学習が見分けやすくなります。
+
+```bat
+python C:\ShogiScripts\PsvTools\psv_exclude.py test_nomax.psv --exclude teacher_nomax.psv branch.psv -o test_excl.psv
+```
+
+- `--exclude` に、学習に使う PSV を全部並べます (ステップ 8b の `tree_rescored.psv` も混ぜるなら、それも足します)。
+- 同じ局面かどうかは、盤面・持ち駒・手番 (PackedSfen の 32 バイト) だけで決めます。手数・評価値・勝敗は見ないので、
+  違う手順で同じ局面になったものも取り除きます。学習用に 1 回でも出た局面は、検証用から何回出ていても全部取り除きます。
+- 検証用だけをメモリに読み、学習用は順に読み流すだけなので、学習用が何 GB あってもメモリは検証用の大きさ程度で済みます。
+- 取り除いた数を、学習用のファイルごとと手数の帯ごとに表示します。`--dry-run` を付けると数えるだけで書き出しません。
+- 序盤の局面は検証用からほとんど消えるので、検証の局面の分布が変わります。取り除く前の検証用で測った損失とは比べられません。
+- 出力は局の途中の局面が抜けるので、`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`psv_to_pack.py` には使いません
+  (それらは先にかけます)。
+
 ```bat
 python C:\ShogiScripts\PsvTools\psv_shuffle.py teacher_nomax.psv branch.psv -o train.psv ^
   --seed 5 --memory-mib 16384 ^
   --dedup --dedup-mode trimmed --dedup-trim 10 --dedup-space winrate ^
   --dedup-result-prior K --dedup-mate-conflict last --dedup-scale S --dedup-result sample
 
-python C:\ShogiScripts\PsvTools\psv_shuffle.py test_nomax.psv -o test.psv ^
+python C:\ShogiScripts\PsvTools\psv_shuffle.py test_excl.psv -o test.psv ^
   --seed 6 --memory-mib 16384 ^
   --dedup --dedup-mode trimmed --dedup-trim 10 --dedup-space winrate ^
   --dedup-result-prior K --dedup-mate-conflict last --dedup-scale S --dedup-result sample
@@ -561,8 +580,11 @@ quit
 
 置き換えると、**別々だった局面が同じ静かな局面に集まるので、重複がぐっと増えます**。
 そのため、K を推定し直してからシャッフルします。
+検証用は、置き換えたあとのファイルどうしで、学習用に出てくる局面を取り除き直します (置き換えで局面が変わるため)。
 
 ```bat
+python C:\ShogiScripts\PsvTools\psv_exclude.py test_qs_raw.psv --exclude teacher_qs.psv branch_qs.psv -o test_qs_excl.psv
+
 python C:\ShogiScripts\PsvTools\psv_dup_stats.py teacher_qs.psv --out dup_main_qs.tsv ^
   --min-count 10 --top 0 --scale S --memory-mib 12288 --estimate-prior
 
@@ -571,7 +593,7 @@ python C:\ShogiScripts\PsvTools\psv_shuffle.py teacher_qs.psv branch_qs.psv -o t
   --dedup --dedup-mode trimmed --dedup-trim 10 --dedup-space winrate ^
   --dedup-result-prior K --dedup-mate-conflict last --dedup-scale S --dedup-result sample
 
-python C:\ShogiScripts\PsvTools\psv_shuffle.py test_qs_raw.psv -o test_qs.psv ^
+python C:\ShogiScripts\PsvTools\psv_shuffle.py test_qs_excl.psv -o test_qs.psv ^
   --seed 8 --memory-mib 16384 ^
   --dedup --dedup-mode trimmed --dedup-trim 10 --dedup-space winrate ^
   --dedup-result-prior K --dedup-mate-conflict last --dedup-scale S --dedup-result sample
@@ -668,7 +690,8 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py D:\work\tree.w*.psv --output tree
 - 出力の局面は対局の順に並んでいないので、`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`psv_to_pack.py` には使いません。
   学習用と検証用に分けるときは、集める段階で別々のファイルに書いておくのが簡単です
   (たとえば `tree.w00.psv` だけを検証用にして、学習用は `tree.w0[1-9].psv` で探索し直すなど。
-  ただし同じ局面が両方に入ることはあります)。
+  同じ局面が両方に入ることがあるので、検証用からは `psv_exclude.py` で学習用の局面を取り除きます)。
+- 学習に混ぜるときは、ステップ 6 の `psv_exclude.py` の `--exclude` に `tree_rescored.psv` も足します。
 - ほかの教師データと一緒に、ステップ 6 の `psv_shuffle.py` でまとめてシャッフルできます。
 
 ### ステップ 9 (追加): 進行度の分類器を作る (`psv_to_pack.py` → BulletOu `progress-train`)
@@ -746,8 +769,8 @@ CPU が AVX2 に対応していない可能性があります。[4b](#4b-cshogi-
 正常です。同じ局面をまとめるときに、念のため確実な方法でやり直しているだけで、結果は変わりません。
 
 **Q. `*.psv` のようなワイルドカードは使える?**
-コマンドプロンプトは `*` を展開しませんが、`psv_shuffle.py`・`psv_dup_stats.py`・`psv_fit_scale.py` はスクリプト側で展開します。
-ファイルが多いときは `dir /b /s *.psv > list.txt` で一覧を作り、`--input-list list.txt` で渡すこともできます。
+コマンドプロンプトは `*` を展開しませんが、`psv_shuffle.py`・`psv_dup_stats.py`・`psv_fit_scale.py`・`psv_exclude.py` (`--exclude`) はスクリプト側で展開します。
+ファイルが多いときは `dir /b /s *.psv > list.txt` で一覧を作り、`--input-list list.txt` (`psv_exclude.py` では `--exclude-list list.txt`) で渡すこともできます。
 
 **Q. 生成中のファイルに検査やスケール推定をかけても大丈夫?**
 大丈夫です。末尾の書きかけのレコードは無視されます (警告が出ますが正常です)。
@@ -758,7 +781,7 @@ CPU が AVX2 に対応していない可能性があります。[4b](#4b-cshogi-
 **Q. どの順番でスクリプトを使えばいい?**
 「対局の順に並んでいる」ことが必要なスクリプト (`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`psv_to_pack.py`) は、
 シャッフルや `qsearch_psv` の**前**に使います。
-順番は **生成 → 検査 → 最大手数の除去 (→ 分割) → (qsearch_psv) → 重複の統計 → シャッフル** です。
+順番は **生成 → 検査 → 最大手数の除去 (→ 分割) → (qsearch_psv) → 重複の統計 → (検証用は学習用の局面の除去) → シャッフル** です。
 
 **Q. 生成中に PC が重い**
 `yo_selfplay_psv.py` (や `psv_rescore.py`) に `--priority below-normal` を付けるか、`--workers` を減らしてください。
