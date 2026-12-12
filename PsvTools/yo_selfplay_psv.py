@@ -21,8 +21,14 @@
 4. (--output-branch) 珍しい出力バケット (BulletOu の k3k3。両玉が自陣の bucket 8 以外) の局面から、
    最善手に近い別の手 (MultiPV の上位、またはバケットを変える玉の手) を 1 手だけ指した局面を作り、
    本筋と同じ思考量で解析して別の PSV に追記する。本当の勝敗はないので、勝敗欄は評価値の勝率で引く。
-   本筋の対局・解析が終わってから行うので、本筋の PSV は --output-branch なしのときと同じになる。
-5. (--pack-out) 本筋の対局を、対局単位の棋譜 .pack (BulletOu の progress-train などが読む形式) にも追記する。
+   本筋の対局・解析が終わってから行うので、その対局の本筋の PSV は --output-branch なしのときと同じになる
+   (--no-isready-each-game では置換表と探索の履歴が次の対局に持ち越されるので、次の対局からは同じにならない)。
+5. (--output-better) 解析の最善手が本筋で指した手と違った局面から、その最善手を指した局面 (子局面) を作り、
+   本筋と同じ思考量で解析して別の PSV に追記する。勝敗欄は枝分かれ局面と同じく評価値の勝率で引く。
+   序盤のランダムな手を指した局面からは作らない。その対局の本筋と枝分かれ局面が終わってから行うので、その対局の
+   本筋と枝分かれ局面の PSV は変わらない (--no-isready-each-game では置換表と探索の履歴が次の対局に持ち越されるので、
+   次の対局からは --output-better なしのときと同じ棋譜にはならない。--output-branch も同じ)。
+6. (--pack-out) 本筋の対局を、対局単位の棋譜 .pack (BulletOu の progress-train などが読む形式) にも追記する。
    PSV は局面単位なのでシャッフルすると対局の区切りがわからなくなるが、.pack は 1 局ずつ
    「開始局面 + (指し手, 評価値) の列 + 終局マーカー」を持つ。形式は下の「.pack」の節を参照。
 
@@ -1142,6 +1148,8 @@ class PlyRecord:
     analyses: list[Score | None] = field(default_factory=list)  # 解析 1 回目, 2 回目, ... の評価値
     play_by: int = BLACK  # 対局時の評価値を出したエンジン (BLACK=--engine-black 側 / WHITE=--engine-white 側)
     analysis_by: list[int] = field(default_factory=list)  # 解析ごとの評価値を出したエンジン
+    analysis_moves: list[str] = field(default_factory=list)  # 解析ごとの最善手 (--output-better で使う)
+    is_random: bool = False  # 序盤のランダムな手を指した局面 (--record-random-moves で書き出すもの)
     elapsed_ms: int | None = None  # 対局時にこの局面で使った時間 (ミリ秒)
     bucket: int = -1  # 出力バケット (king_bucket)
 
@@ -1487,6 +1495,7 @@ def play_game(engines: Engines, cfg: argparse.Namespace, rng: random.Random,
                 rec.play_by = seat[board.turn]
                 rec.play = vals[0][1]
                 rec.move_usi = usi
+                rec.is_random = True
                 if moved_piece_type(usi) == ROOK:
                     rook_moved[board.turn] = True
                 rec.move16 = push(usi, ValueError, "MultiPV のランダム手が非合法手です")
@@ -1596,6 +1605,7 @@ def analyze_game(engines: Engines, game: Game, go_args: str, use_book: bool, pas
             res = engines[side].go(game.position_cmd(rec.move_index), go_args)
             rec.analyses.append(res.score)
             rec.analysis_by.append(side)
+            rec.analysis_moves.append(res.bestmove)
 
 
 @dataclass(slots=True)
@@ -1722,6 +1732,86 @@ def branch_game(engines: Engines, game: Game, cfg: argparse.Namespace, rng: rand
             kind, d = pool[mv]
             out.append(BranchRecord(rec, mv, kind, d, crec))
     return out
+
+
+@dataclass(slots=True)
+class BetterRecord:
+    """解析の最善手が本筋で指した手と違った局面から、その最善手を指した局面 (--output-better)。"""
+
+    parent: PlyRecord  # 本筋の局面
+    move_usi: str  # 解析の最善手 (本筋で指した手とは違う手)
+    rec: PlyRecord  # 指した後の局面 (解析の評価値が入る。move_usi は子局面の解析の最善手)
+
+
+@dataclass(slots=True)
+class BetterStats:
+    """--output-better の集計 (1 局分)。手数の帯は BETTER_BANDS。"""
+
+    checked: list[int] = field(default_factory=lambda: [0] * len(BETTER_BANDS))  # 比べた局面
+    differed: list[int] = field(default_factory=lambda: [0] * len(BETTER_BANDS))  # 最善手が本筋の手と違った局面
+
+
+BETTER_BANDS = ((1, 40), (41, 100), (101, 10 ** 9))  # 手数の帯 (表示用)
+
+
+def band_of(ply: int) -> int:
+    return next(i for i, (lo, hi) in enumerate(BETTER_BANDS) if ply <= hi)
+
+
+def better_game(engines: Engines, game: Game, cfg: argparse.Namespace) -> tuple[list[BetterRecord], BetterStats]:
+    """本筋の解析の最後の回の最善手が、本筋で指した手と違った局面から、その最善手を指した局面を作って解析する。
+
+    本筋の棋譜・評価値には一切手を加えない (対局・解析・枝分かれ局面が終わってから行い、置換表だけを引き続き使う)。
+    序盤のランダムな手を指した局面 (--record-random-moves で書き出すもの) と、投了・宣言勝ちの局面からは作らない。
+    指した後の局面は本筋と同じ思考量 (--analysis-*) で --better-analysis-passes 回解析する。
+    """
+    def side_of(turn: int) -> int:
+        by = cfg.analysis_engine
+        return game.seat[turn] if by == "mover" else (BLACK if by == "black" else WHITE)
+
+    stats = BetterStats()
+    by_index = {rec.move_index: rec for rec in game.records}
+    board = make_board(game.base, cfg.board_impl)
+    parents: list[tuple[PlyRecord, str, str]] = []  # (親, 親の sfen, 解析の最善手)
+    for i in range(len(game.moves) + 1):
+        rec = by_index.get(i)
+        if (rec is not None and rec.move16 and not rec.is_random and rec.analysis_moves
+                and rec.game_ply + 1 >= cfg.min_ply):
+            best = rec.analysis_moves[-1]
+            b = band_of(rec.game_ply)
+            stats.checked[b] += 1
+            if best not in ("resign", "win", "") and best != rec.move_usi:
+                stats.differed[b] += 1
+                parents.append((rec, board.sfen(), best))
+        if i < len(game.moves):
+            if board.push_usi(game.moves[i]) is None:
+                raise EngineError(f"別の最善手の局面用に棋譜を並べ直せません: {game.moves[i]} (局面 {board.sfen()})")
+
+    if parents and not cfg.analysis_use_book:  # 解析と同じく定跡を切る
+        for e in unique_engines(engines):
+            e.set_book("false")
+    out: list[BetterRecord] = []
+    for rec, sfen, mv in parents:
+        child = make_board("sfen " + sfen, cfg.board_impl)
+        if child.push_usi(mv) is None:
+            raise EngineError(f"解析の最善手が非合法手です: {mv} (局面 {sfen})")
+        if not child.has_legal_move():
+            continue  # 詰んでいる局面は解析しない
+        crec = make_record(child, rec.move_index + 1)
+        pos = game.position_cmd(rec.move_index)
+        cpos = pos + (" " if rec.move_index else " moves ") + mv
+        cside = side_of(crec.turn)
+        best = ""
+        for _ in range(cfg.better_analysis_passes):
+            res = engines[cside].go(cpos, cfg.analysis_go_args)
+            crec.analyses.append(res.score)
+            crec.analysis_by.append(cside)
+            best = res.bestmove
+        crec.move_usi = best
+        if best not in ("resign", "win", ""):
+            crec.move16 = child.push_usi(best) or 0
+        out.append(BetterRecord(rec, mv, crec))
+    return out, stats
 
 
 # ---------------------------------------------------------------------------
@@ -2058,6 +2148,41 @@ def branches_to_psv(branches: list[BranchRecord], cfg: argparse.Namespace,
     return rows, details, buckets
 
 
+def betters_to_psv(betters: list[BetterRecord], cfg: argparse.Namespace,
+                   rng: random.Random) -> tuple[list[bytes], list[dict]]:
+    """別の最善手の局面 (--output-better) を PSV にする。戻り値は (PSV の行, 棋譜用の詳細)。"""
+    rows: list[bytes] = []
+    details: list[dict] = []
+    for bt in betters:
+        rec = bt.rec
+        chosen = choose_score(rec, cfg.score_unit, cfg.score_select, cfg.score_mean_scale, cfg.mate_conflict,
+                              cfg.score_factors, not cfg.keep_unconfirmed_mates)
+        detail = {
+            "parent_ply": bt.parent.game_ply,
+            "played": bt.parent.move_usi,
+            "move": bt.move_usi,
+            "ply": rec.game_ply,
+            "analyses": [str(sc) if sc else None for sc in rec.analyses],
+            "best": rec.move_usi,
+            "score": chosen[0] if chosen else None,
+            "result": None,
+            "psv": False,  # "written" にしない (psv_check などが本筋の局面数と突き合わせるため。枝分かれ局面と同じ)
+        }
+        details.append(detail)
+        if chosen is None or chosen[0] is None:
+            continue
+        v = chosen[0]
+        if cfg.skip_in_check and rec.in_check:
+            continue
+        if cfg.skip_mate_scores and abs(v) >= VALUE_MATE_IN_MAX_PLY:
+            continue
+        result = sample_result(v, cfg.better_result_scale, rng)
+        rows.append(PSV_STRUCT.pack(rec.psfen, v, rec.move16, min(rec.game_ply, 0xFFFF), result, 0))
+        detail["result"] = result
+        detail["psv"] = True
+    return rows, details
+
+
 # ---------------------------------------------------------------------------
 # 実行管理
 # ---------------------------------------------------------------------------
@@ -2271,6 +2396,14 @@ class Shared:
         if cfg.output_branch:
             repair_psv(cfg.output_branch)
             self.branch_out = open(cfg.output_branch, "ab")
+        # 別の最善手の局面 (--output-better)
+        self.better_out = None
+        self.better_positions = 0
+        self.better_checked = [0] * len(BETTER_BANDS)
+        self.better_differed = [0] * len(BETTER_BANDS)
+        if cfg.output_better:
+            repair_psv(cfg.output_better)
+            self.better_out = open(cfg.output_better, "ab")
         if cfg.kifu_out:
             repair_jsonl(cfg.kifu_out)
             # 追記するときは局番号を前回の続きから振る (KIF のファイル名が重ならず、ランダム序盤も前回と変わる)
@@ -2355,7 +2488,8 @@ class Shared:
     def write(self, game_no: int, game: Game, arr: list[bytes], details: list[dict],
               t_play: float, t_ana: float, worker: int,
               branch: tuple[list[bytes], list[dict], list[int], list[BranchRecord]] | None = None,
-              t_branch: float = 0.0, pack: bytes | None = None) -> None:
+              t_branch: float = 0.0, pack: bytes | None = None,
+              better: tuple[list[bytes], list[dict], BetterStats] | None = None, t_better: float = 0.0) -> None:
         assert game.result is not None
         with self.lock:
             self.out.write(b"".join(arr))
@@ -2375,6 +2509,14 @@ class Shared:
                         self.branch_kinds[d["kind"]] += 1
                 for b in b_buckets:
                     self.branch_buckets[b] += 1
+            if better is not None and self.better_out is not None:
+                bt_rows, _, bt_stats = better
+                self.better_out.write(b"".join(bt_rows))
+                self.better_out.flush()
+                self.better_positions += len(bt_rows)
+                for i in range(len(BETTER_BANDS)):
+                    self.better_checked[i] += bt_stats.checked[i]
+                    self.better_differed[i] += bt_stats.differed[i]
             for rec, d in zip(game.records, details):
                 if d["written"] and rec.bucket >= 0:
                     self.main_buckets[rec.bucket] += 1
@@ -2389,6 +2531,8 @@ class Shared:
                 }
                 if branch is not None:
                     rec["branches"] = branch[1]  # "plies" の後に置く (psv_check の棋譜の読み取りに合わせて)
+                if better is not None:
+                    rec["better"] = better[1]  # 別の最善手の局面 ("plies" の後)
                 if self.cfg.time_control_kif:
                     rec["time_control"] = self.cfg.time_control_kif
                 if self.cfg.separate_engines:
@@ -2439,6 +2583,8 @@ class Shared:
             branch_desc = ""
             if branch is not None:
                 branch_desc = f" 枝{len(branch[0])}局面 {t_branch:.1f}s"
+            if better is not None:
+                branch_desc += f" 別解{len(better[0])}局面 {t_better:.1f}s"
             log.info(
                 "game %d [w%d]%s: %d手 %s(%s) 書出%d局面 (%s) 対局%.1fs 解析%.1fs%s | 累計 %s",
                 game_no, worker, seating, game.start_ply + len(game.moves) - 1, winner, game.result.reason, len(arr),
@@ -2446,6 +2592,17 @@ class Shared:
             )
             if self.branch_out is not None and self.games_done % 1000 == 0:
                 log.info("%s", self.branch_summary())
+            if self.better_out is not None and self.games_done % 1000 == 0:
+                log.info("%s", self.better_summary())
+
+    def better_summary(self) -> str:
+        """別の最善手の局面の数と、最善手が本筋の手と違った割合 (手数の帯ごと) (lock を持った状態で呼ぶ)。"""
+        def rate(d: int, c: int) -> str:
+            return f"{d:,}/{c:,} ({100 * d / c:.1f}%)" if c else "0/0"
+        bands = "  ".join(f"{lo}〜{hi if hi < 10 ** 9 else ''}手 {rate(d, c)}"
+                          for (lo, hi), d, c in zip(BETTER_BANDS, self.better_differed, self.better_checked))
+        return (f"別の最善手の局面 {self.better_positions:,}局面  解析の最善手が本筋の手と違った局面: "
+                f"全体 {rate(sum(self.better_differed), sum(self.better_checked))}  {bands}")
 
     def branch_summary(self) -> str:
         """枝分かれ局面のバケット別の数を、本筋の数と並べた文字列 (lock を持った状態で呼ぶ)。"""
@@ -2461,7 +2618,7 @@ class Shared:
     def close(self) -> None:
         # 書き込みに失敗した後 (ディスクがいっぱいなど) は、close の flush でも同じエラーになる。
         # 1 つのファイルで失敗しても残りは閉じ、エラーとして終わる
-        for f in (self.out, self.branch_out, self.kifu, self.io_log):
+        for f in (self.out, self.branch_out, self.better_out, self.kifu, self.io_log):
             if f is None:
                 continue
             try:
@@ -2530,8 +2687,9 @@ def check_sampling(cfg: argparse.Namespace) -> list[Path]:
             continue
         if not base.parent.is_dir():
             raise SystemExit(f"{SAMPLE_FILE_OPT} のフォルダがありません: {base.parent}")
-        if base.resolve() in {cfg.output.resolve(), *( [cfg.output_branch.resolve()] if cfg.output_branch else [])}:
-            raise SystemExit(f"{SAMPLE_FILE_OPT} に --output / --output-branch と同じファイルは指定できません")
+        if base.resolve() in {cfg.output.resolve(), *([cfg.output_branch.resolve()] if cfg.output_branch else []),
+                              *([cfg.output_better.resolve()] if cfg.output_better else [])}:
+            raise SystemExit(f"{SAMPLE_FILE_OPT} に --output / --output-branch / --output-better と同じファイルは指定できません")
         rate = dict(sp.options).get(SAMPLE_RATE_OPT, "0")
         try:
             ok = 0.0 < float(rate) <= 1.0
@@ -2581,6 +2739,10 @@ def worker_main(wid: int, shared: Shared, start_lines: list[str]) -> None:
                 if cfg.output_branch and not (cfg.skip_draw_games and game.result and game.result.winner is None):
                     branches = branch_game(engine, game, cfg, rng)
                 t3 = time.monotonic()
+                betters: tuple[list[BetterRecord], BetterStats] | None = None
+                if cfg.output_better and not (cfg.skip_draw_games and game.result and game.result.winner is None):
+                    betters = better_game(engine, game, cfg)
+                t4 = time.monotonic()
             except ValueError as e:  # 開始局面ファイルの不備
                 consecutive_errors += 1
                 log.error("game %d [w%d] を破棄: %s", game_no, wid, e)
@@ -2632,7 +2794,14 @@ def worker_main(wid: int, shared: Shared, start_lines: list[str]) -> None:
             if branches is not None:
                 b_rows, b_details, b_buckets = branches_to_psv(branches, cfg, rng)
                 branch_out = (b_rows, b_details, b_buckets, branches)
-            shared.write(game_no, game, arr, details, t1 - t0, t2 - t1, wid, branch_out, t3 - t2, pack)
+            better_out = None
+            if betters is not None:
+                # 勝敗の抽選には別の乱数を使う (--output-better の有無で枝分かれ局面の勝敗が変わらないように)
+                brng = random.Random(f"better-{cfg.seed}-{cfg.seed_salt}-{game_no}")
+                bt_rows, bt_details = betters_to_psv(betters[0], cfg, brng)
+                better_out = (bt_rows, bt_details, betters[1])
+            shared.write(game_no, game, arr, details, t1 - t0, t2 - t1, wid, branch_out, t3 - t2, pack,
+                         better_out, t4 - t3)
     except Exception:
         # 書き込みの失敗 (ディスクがいっぱいなど) や想定外の不具合。黙ってワーカーが消えると、
         # 残りのワーカーだけで続けたり「完了」と表示したりするので、全体を止めて知らせる
@@ -2865,6 +3034,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help="枝分かれ局面の勝敗欄を、勝率 1 / (1 + exp(-評価値 / S)) で引いて決めるときの S "
                          "(--score-rescale 後の単位)。学習の wrm_target_scaling (S-teacher) と同じ値にする。"
                          "省略時は --score-mean-scale")
+    bt = p.add_argument_group(
+        "別の最善手の局面 (--output-better): 解析の最善手が本筋で指した手と違った局面から、その最善手を指した局面を"
+        "解析して別の PSV に書く (本筋・枝分かれ局面の棋譜と評価値は変わらない)")
+    bt.add_argument("--output-better", type=Path, default=None, metavar="PSV",
+                    help="別の最善手の局面の出力 PSV (追記)。学習データには psv_shuffle で本筋と結合し、test 用には"
+                         "本筋だけを使う。最善手は解析の最後の回のもの。序盤のランダムな手の局面からは作らない")
+    bt.add_argument("--better-analysis-passes", type=int, default=1, metavar="N",
+                    help="別の最善手の局面を解析する回数 (思考量は --analysis-* と同じ。評価値の選び方は --score-select)")
+    bt.add_argument("--better-result-scale", type=float, default=None, metavar="S",
+                    help="別の最善手の局面の勝敗欄を、勝率 1 / (1 + exp(-評価値 / S)) で引いて決めるときの S "
+                         "(--score-rescale 後の単位)。学習の wrm_target_scaling (S-teacher) と同じ値にする。"
+                         "省略時は --branch-result-scale (それもなければ --score-mean-scale)")
     p.add_argument("--seed", type=int, default=None,
                    help="ランダム序盤用の乱数 seed (局番号と組み合わせる)。省略時は実行ごとに変わる。"
                         "既存の出力に追記するときは、前回と同じ序盤にならないよう局番号の続きや既存の局面数を混ぜる")
@@ -3057,6 +3238,24 @@ def main(argv: list[str] | None = None) -> int:
         if cfg.branch_result_scale <= 0:
             raise SystemExit("--branch-result-scale は正の値を指定してください")
 
+    if cfg.output_better:
+        outs = [cfg.output.resolve()] + ([cfg.output_branch.resolve()] if cfg.output_branch else [])
+        if cfg.output_better.resolve() in outs:
+            raise SystemExit("--output-better は --output / --output-branch と別のファイルにしてください")
+        if cfg.analysis_passes < 1:
+            raise SystemExit("--output-better は解析の最善手を使うので、--analysis-passes を 1 以上にしてください")
+        if not cfg.analysis_go_args:
+            raise SystemExit("--output-better を使うときは、解析の思考量を "
+                             "--analysis-nodes / --analysis-time / --analysis-depth で指定してください")
+        if cfg.better_analysis_passes < 1:
+            raise SystemExit("--better-analysis-passes は 1 以上を指定してください")
+        if cfg.better_result_scale is None:
+            cfg.better_result_scale = cfg.branch_result_scale or cfg.score_mean_scale
+            log.warning("--better-result-scale が指定されていないので %g を使います。学習の wrm_target_scaling "
+                        "(本筋で測った S-teacher) と同じ値を指定してください", cfg.better_result_scale)
+        if cfg.better_result_scale <= 0:
+            raise SystemExit("--better-result-scale は正の値を指定してください")
+
     if (cfg.games > 1 and not start_lines and cfg.random_opening_ply[1] == 0 and cfg.threads == 1):
         log.warning("開始局面ファイル・ランダム序盤なし、かつ 1 スレッドです。"
                     "探索が決定的だと毎局同じ棋譜になります")
@@ -3105,6 +3304,9 @@ def main(argv: list[str] | None = None) -> int:
                  f"{cfg.branch_max_score} 以下" if cfg.branch_max_score > 0 else "制限なし",
                  "あり" if cfg.branch_king_cross else "なし",
                  cfg.analysis_go_args, cfg.branch_analysis_passes, cfg.branch_result_scale)
+    if cfg.output_better:
+        log.info("別の最善手の局面: output=%s 解析 go %s x %d回 / 勝敗は σ(評価値/%g) で抽選",
+                 cfg.output_better, cfg.analysis_go_args, cfg.better_analysis_passes, cfg.better_result_scale)
     if not cfg.isready_each_game or cfg.priority != "normal":
         log.info("isready: %s / 優先度: %s",
                  "対局ごと" if cfg.isready_each_game else "最初の 1 回だけ (以降は usinewgame のみ)", cfg.priority)
@@ -3150,6 +3352,8 @@ def main(argv: list[str] | None = None) -> int:
                      (("タイムアウト", shared.timeouts), ("エンジンの異常", shared.engine_errors)) if n))
     if cfg.output_branch:
         log.info("%s → %s", shared.branch_summary(), cfg.output_branch)
+    if cfg.output_better:
+        log.info("%s → %s", shared.better_summary(), cfg.output_better)
     if sample_bases:
         files = sample_files(sample_bases)
         n = sum(p.stat().st_size // SAMPLE_RECORD for p in files)
