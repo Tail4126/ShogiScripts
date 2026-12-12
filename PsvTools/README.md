@@ -207,7 +207,7 @@ Sandy Bridge (Core i 第 2 世代) などでは、cshogi をソースからビ�
    ```
 
    最後の行の `cshogi-XXXX.whl` は、`dir dist` で表示されたファイル名に置き換えてください
-   (例: `cshogi-1.3.3+native-cp315-cp315-win_amd64.whl`)。
+   (例: `cshogi-1.3.4+native-cp315-cp315-win_amd64.whl`)。
 
 ### 5. 動くか確かめる
 
