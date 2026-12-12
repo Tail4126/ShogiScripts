@@ -25,8 +25,14 @@
   JSONL がない前半の局 (--kifu-out なしで生成した分) はそのまま残す。
   局面の検査は --sample の局面だけなので、壊れた局面を漏れなく取り除くなら --sample 0 にする (時間がかかる)。
 
+対局の続きでない PSV (--positions-only)
+  yo_selfplay_psv.py の --output-branch / --output-better の PSV は、1 局面ずつ別の局面なので、対局の検査
+  (局数・勝敗の向き・次の局面とのつながり) は意味がない (以前は「問題があります」と出ていた)。
+  --positions-only を付けると、形式と局面ごとの検査 (PackedSfen の読み直し・指し手の合法性) だけをする。
+
 使い方
   psv_check.py teacher_gen2.psv
+  psv_check.py branch.psv --positions-only
   psv_check.py teacher_gen2.psv --kifu games_gen2.jsonl
   psv_check.py teacher_gen2.psv --sample 0          (全局面を cshogi で検査。時間がかかる)
   psv_check.py teacher_gen2.psv --target-games 1700000   (目標まであと何局かも表示)
@@ -87,8 +93,8 @@ def fmt_n(n: float) -> str:
     return f"{n:,.0f}"
 
 
-def scan(path: Path, total: int, probs: Problems) -> dict:
-    """全レコードを numpy で調べ、対局ごとの局面数などを返す。"""
+def scan(path: Path, total: int, probs: Problems, games: bool = True) -> dict:
+    """全レコードを numpy で調べ、対局ごとの局面数などを返す。games=False なら勝敗の向きの検査をしない。"""
     mm = np.memmap(path, dtype=np.uint8, mode="r", shape=(total, RECORD))
     game_len: list[np.ndarray] = []
     n_mate = n_limit = n_draw_rec = 0
@@ -147,7 +153,7 @@ def scan(path: Path, total: int, probs: Problems) -> dict:
         pbv = np.empty(n, dtype=np.int32)
         pbv[0] = prev_bv if prev_bv is not None else bv[0]
         pbv[1:] = bv[:-1]
-        m = (~is_start) & (bv != pbv)
+        m = (~is_start) & (bv != pbv) & games
         probs.add("1 局の中で勝敗の向きが変わっている (壊れているか、対局の切れ目の見落とし)", int(m.sum()), where(m))
 
         # 対局ごとの局面数
@@ -225,7 +231,7 @@ CHECK_BLOCK = 1 << 16  # 局面の検査で 1 回に (1 つのプロセスが) �
 PARALLEL_MIN = 1 << 19  # この局面数以上を調べるときだけ複数のプロセスで並列に調べる
 
 
-def check_block(path: str, total: int, start: int, stop: int, idx: np.ndarray | None) -> tuple:
+def check_block(path: str, total: int, start: int, stop: int, idx: np.ndarray | None, chain: bool = True) -> tuple:
     """局面 idx (None なら start..stop-1 の全部) を cshogi で調べる (並列に呼ばれる)。
 
     戻り値: (種類ごとの件数, 種類ごとの例 (MAX_SHOW 件まで), 壊れたレコードの番号)
@@ -286,7 +292,7 @@ def check_block(path: str, total: int, start: int, stop: int, idx: np.ndarray | 
                 ex["ill"].append(f"局面 {i:,} ({board.sfen()} の指し手 {m16})")
             continue
         # 同じ対局で次の手数のレコードがあれば、指し手を指した局面と一致するか
-        if i + 1 < total and nb[o + 36] | (nb[o + 37] << 8) == (rb[o + 36] | (rb[o + 37] << 8)) + 1:
+        if chain and i + 1 < total and nb[o + 36] | (nb[o + 37] << 8) == (rb[o + 36] | (rb[o + 37] << 8)) + 1:
             push(move)
             to_psfen(out)
             if out.tobytes() != nb[o:o + 32]:
@@ -297,7 +303,8 @@ def check_block(path: str, total: int, start: int, stop: int, idx: np.ndarray | 
     return cnt, ex, np.array(bad, dtype=np.int64)
 
 
-def check_positions(path: Path, total: int, sample: int, probs: Problems, seed: int, jobs: int = 0) -> int:
+def check_positions(path: Path, total: int, sample: int, probs: Problems, seed: int, jobs: int = 0,
+                    chain: bool = True) -> int:
     """抜き出した局面を cshogi で調べる。調べた局面数を返す (cshogi がなければ -1)。
 
     調べる局面が多いとき (--sample 0 など) は、jobs 個 (0 なら CPU の数) のプロセスで並列に調べる。
@@ -329,7 +336,7 @@ def check_positions(path: Path, total: int, sample: int, probs: Problems, seed: 
     if n_jobs > 1 and n >= PARALLEL_MIN:
         print(f"  局面の検査: {n_jobs} プロセスで並列に調べます", file=sys.stderr)
         with ProcessPoolExecutor(n_jobs) as ex:
-            futs = {ex.submit(check_block, str(path), total, a, b, s): k for k, (a, b, s) in enumerate(tasks)}
+            futs = {ex.submit(check_block, str(path), total, a, b, s, chain): k for k, (a, b, s) in enumerate(tasks)}
             for fut in as_completed(futs):
                 k = futs[fut]
                 results[k] = fut.result()
@@ -338,7 +345,7 @@ def check_positions(path: Path, total: int, sample: int, probs: Problems, seed: 
                 show()
     else:
         for k, (a, b, s) in enumerate(tasks):
-            results[k] = check_block(str(path), total, a, b, s)
+            results[k] = check_block(str(path), total, a, b, s, chain)
             done += (b - a) if s is None else len(s)
             show()
     if last_print > t0:
@@ -632,7 +639,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--fix-kifu", type=Path, default=None, metavar="JSONL",
                    help="--fix の JSONL の出力 (省略時は 元の名前.fixed.jsonl)")
     p.add_argument("--force", action="store_true", help="--fix の出力ファイルが既にあっても上書きする")
+    p.add_argument("--positions-only", action="store_true",
+                   help="対局の続きでない PSV (--output-branch / --output-better の出力など) 用。局数・勝敗の向き・"
+                        "次の局面とのつながりを調べず、形式と局面ごとの検査だけをする")
     args = p.parse_args(argv)
+    if args.positions_only and (args.kifu is not None or args.fix or args.target_games is not None):
+        raise SystemExit("--positions-only は --kifu / --fix / --target-games と一緒には使えません")
 
     path = args.psv
     if not path.is_file():
@@ -649,12 +661,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     t0 = time.monotonic()
-    st = scan(path, total, probs)
+    st = scan(path, total, probs, games=not args.positions_only)
     lens = st["game_len"]
-    n_games = len(lens)
+    n_games = 0 if args.positions_only else len(lens)
     gres = st["game_res"]
     print(f"\n局面数   {fmt_n(total)}")
-    print(f"局数     {fmt_n(n_games)} (gamePly が前の局面より小さくなった所で区切って数えた)")
+    if args.positions_only:
+        print("(--positions-only: 対局の検査はしません)")
+    else:
+        print(f"局数     {fmt_n(n_games)} (gamePly が前の局面より小さくなった所で区切って数えた)")
     if n_games:
         print(f"1 局の局面数  平均 {lens.mean():.1f} / 最小 {lens.min()} / 最大 {lens.max()}")
         bw, ww, dr = int((gres == 1).sum()), int((gres == -1).sum()), int((gres == 0).sum())
@@ -672,12 +687,13 @@ def main(argv: list[str] | None = None) -> int:
     print("|score| の分布 " + " / ".join(f"{lb}: {100 * h / total:.1f}%" for lb, h in zip(labels, hist)))
 
     if args.sample >= 0:
-        n_checked = check_positions(path, total, args.sample, probs, args.seed, args.jobs)
+        n_checked = check_positions(path, total, args.sample, probs, args.seed, args.jobs,
+                                    chain=not args.positions_only)
         if n_checked < 0:
             print("\n局面の検査: cshogi がないので飛ばしました (pip install cshogi)")
         else:
             print(f"\n局面の検査: {fmt_n(n_checked)} 局面を cshogi で調べました "
-                  "(PackedSfen の読み直し / 指し手の合法性 / 次の局面とのつながり)")
+                  "(PackedSfen の読み直し / 指し手の合法性" + ("" if args.positions_only else " / 次の局面とのつながり") + ")")
 
     fix_psv = fix_kifu = None
     if args.fix:

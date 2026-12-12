@@ -44,6 +44,16 @@ game_result の決め方 (``--dedup-result``):
 ``--dedup-result-prior`` を使うと、重複した局面の score に試合の勝率がすでに入っているので、
 学習の λ を 1 未満にすると試合の結果を二重に使うことになる (λ = 1.0 での学習を勧める)。
 
+勝敗が実際の対局の結果でない入力 (``--eval-only``):
+  yo_selfplay_psv.py の --output-branch / --output-better や psv_rescore.py の出力は、勝敗欄を評価値の勝率で
+  引いて決めている。--eval-only に渡した入力のレコードは、同じ局面の score の集計には使うが、勝敗には使わない:
+  - --dedup-result-prior の「試合の勝率」は、実際の対局のレコードの勝敗だけで数える
+    (重複数も実際の対局のレコードの数。実際の対局のレコードが 2 件以上ある局面だけに混ぜる)
+  - game_result は、実際の対局のレコードがあればその中から選ぶ (sample は 1 件を無作為に、majority は多数決)。
+    なければ (--eval-only の入力にしかない局面) 今までどおり全部から選ぶ
+  --eval-only の入力は、ほかの入力と同じく出力に含まれる (重複がなければそのまま出る)。
+  見分けるために一時的に PSV の 40 バイト目 (padding) を使い、出力では 0 に戻す。
+
 速さとメモリ (同じ入力・同じ seed・同じ --memory-mib なら、出力は以前の版とバイト単位で同じ):
   - 並べ替えた配列を丸ごと作らず、少しずつ取り出しながら書き出す
   - 重複除去は、使い終わった配列をすぐに消し、勝敗と詰みは該当するレコードだけで数える
@@ -342,13 +352,18 @@ def group_records(arr: np.ndarray, want_order: bool = False):
     return first, inv, grouped
 
 
+EVAL_ONLY_OFS = 39  # --eval-only の入力の印を一時的に置く場所 (padding)。出力では 0 に戻す
+
+
 def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
                   space: str = "score", scale: float = 600.0, mate_conflict: str = "skip",
                   result_prior: float = 0.0, stats: dict[str, int] | None = None,
-                  result_mode: str = "majority", rng: np.random.Generator | None = None) -> np.ndarray:
+                  result_mode: str = "majority", rng: np.random.Generator | None = None,
+                  eval_only: bool = False) -> np.ndarray:
     """PackedSfen が同じレコードを 1 件にまとめる (arr: (n, 40) uint8)。まとめ方はモジュール説明を参照。
 
     出力は、各局面が入力で最初に現れた順に並ぶ。
+    eval_only=True なら、padding (EVAL_ONLY_OFS) が 1 のレコードは勝敗を使わない (--eval-only。モジュール説明を参照)。
     stats を渡すと、詰みを優先した局面数 ("mate")、詰みが食い違った局面数 ("conflict")、
     試合の勝率を混ぜた局面数 ("result") と、そのうち試合の勝率の方が重かった局面数 ("result_major")
     を加算する。
@@ -444,11 +459,32 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
     results = arr[:, RESULT_OFS].view(np.int8)
     rw = results == 1
     rl = results == -1
+    if eval_only:
+        # 勝敗を数えるのは実際の対局のレコードだけ。実際の対局のレコードがない局面は、今までどおり全部で数える
+        synth = arr[:, EVAL_ONLY_OFS] == 1
+        n_real = np.bincount(inv[~synth], minlength=n_groups)
+        use_all = n_real == 0
+        countable = ~synth | use_all[inv]
+        rw &= countable
+        rl &= countable
+        if stats is not None:
+            n_syn = np.bincount(inv[synth], minlength=n_groups)
+            stats["eval_only_with_real"] = stats.get("eval_only_with_real", 0) + int(
+                np.count_nonzero((n_syn > 0) & (n_real > 0)))
+            stats["eval_only_records_with_real"] = stats.get("eval_only_records_with_real", 0) + int(
+                n_syn[n_real > 0].sum())
+            del n_syn
+        res_counts = np.where(use_all, counts, n_real).astype(np.int32)
+    else:
+        countable = None
+        res_counts = counts
     n_res_win = np.bincount(inv[rw], minlength=n_groups)
     n_res_loss = np.bincount(inv[rl], minlength=n_groups)
     other = ~(rw | rl)
     del rw, rl
     other &= results != 0  # -1・0・1 以外の値 (壊れたレコード) も以前と同じく和に入れる
+    if countable is not None:
+        other &= countable
     result_sum = n_res_win - n_res_loss
     if other.any():
         result_sum = result_sum + np.bincount(inv[other], weights=results[other], minlength=n_groups)
@@ -461,11 +497,12 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
     blended = np.zeros(n_groups, dtype=bool)
     if result_prior > 0:
         eval_wr = 1.0 / (1.0 + np.exp(-agg / scale))
-        wins = (result_sum + counts) / 2.0  # 勝ち + 0.5 × 引き分け
-        p = np.clip((wins + result_prior * eval_wr) / (counts + result_prior), 1e-12, 1.0 - 1e-12)
+        wins = (result_sum + res_counts) / 2.0  # 勝ち + 0.5 × 引き分け
+        p = np.clip((wins + result_prior * eval_wr) / (res_counts + result_prior), 1e-12, 1.0 - 1e-12)
         lim = VALUE_MATE_IN_MAX_PLY - 1  # 詰みスコアと取り違えないよう詰みの範囲には入れない
         mixed = np.clip(scale * np.log(p / (1.0 - p)), -lim, lim)
-        blended = counts > 1
+        # --eval-only のときは、実際の対局のレコードが 2 件以上ある局面だけに混ぜる
+        blended = (counts > 1) if countable is None else (n_real > 1)
         agg = np.where(blended, mixed, agg)
         del eval_wr, wins, p, mixed
 
@@ -504,7 +541,7 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
             used = blended & (n_win == 0) & (n_loss == 0)
             stats["result"] = stats.get("result", 0) + int(np.count_nonzero(used))
             stats["result_major"] = stats.get("result_major", 0) + int(
-                np.count_nonzero(used & (counts >= result_prior)))
+                np.count_nonzero(used & (res_counts >= result_prior)))
             del used
         stats["result_mixed"] = stats.get("result_mixed", 0) + n_mixed
     del scores, n_win, n_loss, only_win, only_loss, blended
@@ -513,7 +550,13 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
         if rng is None:
             rng = np.random.default_rng()
         # (grouped は局面の番号の順に並べた順序なので、局面 g は starts[g]..ends[g]-1)
-        off = np.minimum(np.floor(rng.random(n_groups) * counts).astype(np.int64), counts.astype(np.int64) - 1)
+        if countable is not None:
+            # 局面ごとに実際の対局のレコードを前に並べ、その中 (なければ全部) から選ぶ
+            gpos = np.repeat(np.arange(n_groups, dtype=np.int64), counts)
+            grouped = grouped[np.lexsort(((arr[grouped, EVAL_ONLY_OFS] == 1), gpos))]
+            del gpos
+        off = np.minimum(np.floor(rng.random(n_groups) * res_counts).astype(np.int64),
+                         res_counts.astype(np.int64) - 1)
         new_result = results[grouped[starts.astype(np.int64) + off]].astype(np.int8)
         del off
     elif result_mode == "majority":
@@ -534,6 +577,8 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
     del first
     out[:, SCORE_OFS:SCORE_OFS + 2] = new_score.view(np.uint8).reshape(-1, 2)
     out[:, RESULT_OFS] = new_result.view(np.uint8)
+    if eval_only:
+        out[:, EVAL_ONLY_OFS] = 0
     return out
 
 
@@ -541,15 +586,19 @@ DedupFn = Callable[[np.ndarray], np.ndarray]
 
 
 def shuffle_in_memory(inputs: list[Path], counts: list[int], output: Path, rng: np.random.Generator,
-                      dedup: DedupFn | None) -> tuple[int, int]:
+                      dedup: DedupFn | None, eval_only: set[Path] | None = None) -> tuple[int, int]:
     arr = np.empty((sum(counts), RECORD), dtype=np.uint8)
     pos = 0
     for p, n in zip(inputs, counts):
         read_records_into(p, arr[pos:pos + n])
+        if eval_only:
+            arr[pos:pos + n, EVAL_ONLY_OFS] = 1 if p in eval_only else 0
         pos += n
     n_in = len(arr)
     if dedup is not None:
         arr = dedup(arr)
+    if eval_only:
+        arr[:, EVAL_ONLY_OFS] = 0
     perm = rng.permutation(len(arr))
     with open(output, "wb") as f:
         write_permuted(f, arr, perm)
@@ -558,7 +607,7 @@ def shuffle_in_memory(inputs: list[Path], counts: list[int], output: Path, rng: 
 
 def shuffle_external(inputs: list[Path], counts: list[int], output: Path, rng: np.random.Generator,
                      dedup: DedupFn | None, seed: int, n_buckets: int, chunk_records: int,
-                     tmpdir: Path) -> tuple[int, int]:
+                     tmpdir: Path, eval_only: set[Path] | None = None) -> tuple[int, int]:
     n_in = n_out = 0
     bucket_sizes = np.zeros(n_buckets, dtype=np.int64)
     with tempfile.TemporaryDirectory(prefix="psv_shuffle_", dir=tmpdir) as td:
@@ -576,6 +625,8 @@ def shuffle_external(inputs: list[Path], counts: list[int], output: Path, rng: n
                         n = min(len(buf), total - done)
                         chunk = buf[:n]
                         read_exact(f, chunk)
+                        if eval_only:
+                            chunk[:, EVAL_ONLY_OFS] = 1 if path in eval_only else 0
                         if dedup is not None:
                             ids = (sfen_hash(chunk, seed) % np.uint64(n_buckets)).astype(np.uint16)
                         else:
@@ -609,6 +660,8 @@ def shuffle_external(inputs: list[Path], counts: list[int], output: Path, rng: n
                 read_records_into(bp, arr)
                 if dedup is not None:
                     arr = dedup(arr)
+                if eval_only:
+                    arr[:, EVAL_ONLY_OFS] = 0
                 perm = rng.permutation(len(arr))
                 write_permuted(out, arr, perm)
                 n_out += len(arr)
@@ -659,12 +712,30 @@ def main(argv: list[str] | None = None) -> int:
                    help="集計系 (mean/trimmed/median) で、まとめた局面の game_result の決め方。"
                         "sample=重複から 1 件を無作為に選んだ勝敗 (期待値が実際の勝率と一致する), "
                         "majority=多数決 (以前の動作。互角に近い局面でも勝ち/負けに丸められる)")
+    p.add_argument("--eval-only", type=Path, nargs="+", default=[], metavar="PSV",
+                   help="勝敗が実際の対局の結果でない入力 (--output-branch / --output-better / psv_rescore.py の出力など。"
+                        "ワイルドカードも可)。出力には含め、同じ局面の score の集計にも使うが、"
+                        "--dedup-result-prior の試合の勝率と game_result には使わない (先頭の説明を参照)。"
+                        "ほかの入力と別に、ここにだけ書く")
     p.add_argument("--force", action="store_true", help="出力ファイルが既にあっても上書きする")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%H:%M:%S")
 
+    if args.eval_only and not args.inputs and not args.input_list:
+        raise SystemExit("--eval-only のほかに、実際の対局の入力 PSV を指定してください")
     inputs = collect_inputs(args.inputs, args.input_list, log.warning)
+    eval_only: set[Path] = set()
+    if args.eval_only:
+        eo = collect_inputs(args.eval_only, None, log.warning)
+        both = sorted(set(inputs) & set(eo))
+        if both:
+            raise SystemExit(f"同じファイルが入力と --eval-only の両方にあります: {both[0]}")
+        inputs = inputs + eo
+        eval_only = set(eo)
+        if (args.dedup or args.dedup_mode is not None) and (args.dedup_mode or "first") not in ("mean", "trimmed", "median"):
+            raise SystemExit("--eval-only で重複をまとめるときは、--dedup-mode mean / trimmed / median にしてください "
+                             "(first / maxabs は 1 件をそのまま残すので、勝敗を分けて扱えません)")
     output = args.output.resolve()
     for x in inputs:
         if x == output:
@@ -695,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
                                   space=args.dedup_space, scale=args.dedup_scale,
                                   mate_conflict=args.dedup_mate_conflict,
                                   result_prior=args.dedup_result_prior, stats=mate_stats,
-                                  result_mode=args.dedup_result, rng=result_rng)
+                                  result_mode=args.dedup_result, rng=result_rng, eval_only=bool(eval_only))
         desc = mode
         if mode == "trimmed":
             desc += f" {args.dedup_trim:g}%"
@@ -719,6 +790,10 @@ def main(argv: list[str] | None = None) -> int:
     rng = np.random.default_rng(seed)
     log.info("入力 %d ファイル, %d 局面 (%.2f GiB), seed=%d", len(inputs), total,
              total_bytes / 2**30, seed)
+    if eval_only:
+        n_eo = sum(c for x, c in zip(inputs, counts) if x in eval_only)
+        log.info("勝敗を使わない入力 (--eval-only): %d ファイル, %d 局面 (%s)", len(eval_only), n_eo,
+                 ", ".join(x.name for x in inputs if x in eval_only))
 
     t0 = time.monotonic()
     tmp_out = output.with_name(output.name + ".tmp")
@@ -728,7 +803,7 @@ def main(argv: list[str] | None = None) -> int:
         #  だった。今の版は約 1.3 倍と約 2.9 倍なので、この倍率には余裕がある)
         factor = 4 if dedup is not None else 3
         if total_bytes * factor <= mem:
-            n_in, n_out = shuffle_in_memory(inputs, counts, tmp_out, rng, dedup)
+            n_in, n_out = shuffle_in_memory(inputs, counts, tmp_out, rng, dedup, eval_only)
         else:
             # 1 バケットの処理でも上と同じ倍率のメモリを使うので、1 バケットを mem / factor 以下にする
             n_buckets = max(2, math.ceil(total_bytes * factor / mem))
@@ -740,7 +815,7 @@ def main(argv: list[str] | None = None) -> int:
             log.info("外部シャッフル: %d バケット (1 バケット約 %.0f MiB), 一時ディレクトリ %s",
                      n_buckets, total_bytes / n_buckets / 2**20, tmpdir)
             n_in, n_out = shuffle_external(inputs, counts, tmp_out, rng, dedup, seed, n_buckets,
-                                           chunk_records, tmpdir)
+                                           chunk_records, tmpdir, eval_only)
         os.replace(tmp_out, output)
     except MemoryError:
         tmp_out.unlink(missing_ok=True)
@@ -764,6 +839,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.dedup_result_prior > 0:
                 msg += (f"  試合の勝率を混ぜた {mate_stats['result']} 局面"
                         f" (うち試合の勝率の方が重い {mate_stats['result_major']} 局面)")
+            if eval_only and "eval_only_with_real" in mate_stats:
+                msg += (f"  --eval-only のレコードが実際の対局の局面と重なった {mate_stats['eval_only_with_real']} 局面"
+                        f" ({mate_stats['eval_only_records_with_real']} 件。勝敗には使わず score の集計だけに使った)")
             if "result_mixed" in mate_stats:
                 msg += (f"  勝ちと負けの両方を含む重複局面 {mate_stats['result_mixed']} "
                         f"(勝敗は {args.dedup_result} で決定)")

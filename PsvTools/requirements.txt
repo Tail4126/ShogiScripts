@@ -1,2 +1,3 @@
 numpy
 # cshogi は CPU によって入れ方が違うので README の「セットアップ」を参照
+# グラフ (psv_fit_scale.py --report-dir) を書くなら matplotlib も入れる

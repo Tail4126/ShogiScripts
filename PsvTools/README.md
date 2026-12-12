@@ -41,7 +41,7 @@ Windows のコマンドプロンプトだけで回せるようにしています
 - **学習用と検証用に分ける** (同じ対局の局面が両方に入らないように)
 - 検証用のデータから、**学習用のデータに出てくる局面を取り除く** (学習で見たことのない局面だけで測るため)
 - **シャッフル**・**重複局面のまとめ** (重複の多い局面には実際の勝率を混ぜる。混ぜる割合 K の推定も)
-- 評価値を勝率に直すときの**係数 (スケール) を推定**する
+- 評価値を勝率に直すときの**係数 (スケール) を推定**する。FV_SCALE の分からない評価関数の **FV_SCALE を推定**する
 - やねうら王の探索木から集めた局面 (`ENABLE_SEARCH_TREE_SAMPLING`) を**探索し直して、評価値と最善手を入れ直す**
 - BulletOu の進行度学習で使う**対局単位の棋譜 (.pack)** を作る
 - 2 つのエンジンを対局させて**勝率・Elo・SPRT** を出す (新しい評価関数が強くなったかの確認)
@@ -59,7 +59,7 @@ Windows のコマンドプロンプトだけで回せるようにしています
 | `psv_split.py` | 対局の切れ目で学習用と検証用に分ける (または K 個に分ける) | 不要 |
 | `psv_exclude.py` | 検証用の PSV から、学習用の PSV に出てくる局面 (盤面・持ち駒・手番が同じ局面) を取り除く。学習用が何 GB あってもメモリはわずか | 不要 |
 | `psv_shuffle.py` | PSV を 1 本にまとめてシャッフルする。`--dedup` で同じ局面をまとめる。メモリより大きなファイルも扱える | 不要 |
-| `psv_fit_scale.py` | 評価値と勝敗から、勝率の係数 S を推定する (BulletOu の `wrm_target_scaling` などに使う) | 不要 |
+| `psv_fit_scale.py` | 評価値と勝敗から、勝率の係数 S を推定する (BulletOu の `wrm_target_scaling` などに使う)。FV_SCALE の分からない評価関数の FV_SCALE の推定、信頼区間、グラフも | 不要 (グラフは matplotlib) |
 | `psv_dup_stats.py` | 同じ局面がいくつあるか数え、多い順の一覧 (TSV) や開始局面ファイルを作る | 必要 |
 | `psv_to_pack.py` | シャッフル前の PSV から、対局単位の棋譜 `.pack` を作る (BulletOu の progress-train 用) | 必要 |
 | `psv_rescore.py` | やねうら王の探索木サンプリング (`ENABLE_SEARCH_TREE_SAMPLING`) の PSV を解析し、重複を除いて探索し直し、評価値と最善手を入れて書き出す。止めても続きから再開できる | 必要 |
@@ -373,6 +373,7 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py ^
 | エンジン | `--engine` / `--option 名前=値` | 使うエンジンと、エンジンに渡す USI オプション。定跡は使わない (`USI_OwnBook=false`) |
 | 出力 | `--output` | 教師データ (PSV)。**追記**されます |
 | | `--output-branch` | 枝分かれの局面を書く別の PSV (下の説明を参照) |
+| | `--output-better` | (使うときだけ) 解析の最善手が対局で指した手と違った局面から、最善手を指した局面を書く別の PSV (下の説明を参照) |
 | | `--kifu-out` | 棋譜と評価値の JSONL。検査や KIF 変換に使います |
 | 量と並列 | `--games` | 今回指す対局数 |
 | | `--workers` / `--threads` | 同時に指す対局数 / 1 エンジンのスレッド数。`workers × threads` を CPU のスレッド数くらいにします |
@@ -385,6 +386,18 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py ^
 | | `--no-isready-each-game` | 対局ごとの `isready` を省いて少し速くします |
 | | `--priority below-normal` | 生成中も PC の他の作業が重くなりにくくなります |
 
+**別の最善手の局面 (`--output-better better.psv`、使うときだけ)**
+
+対局は浅く (`--play-depth 5`)、解析は深く (`--analysis-depth 8`) 読むので、解析の最善手が対局で指した手と
+違うことがよくあります。`--output-better` を付けると、その局面で解析の最善手を指した局面 (本筋にない局面) を作り、
+本筋と同じ思考量で解析して別の PSV に書きます。
+
+- 序盤のランダムな手 (`--random-opening-ply`) を指した局面からは作りません。
+- 勝敗欄は、枝分かれの局面と同じく評価値の勝率で引きます (`--better-result-scale`。省略時は `--score-rescale` の右の値など)。
+- 食い違った局面の数だけ探索が増えます。1000 局ごとと終了時に、食い違った割合 (手数の帯ごと) と書き出した局面数を表示します。
+- 学習に使うときは、`branch.psv` と同じように扱います (ステップ 2 の検査、ステップ 6 の `psv_exclude.py` と `psv_shuffle.py` の `--eval-only`、
+  ステップ 8 の `qsearch_psv` に `better.psv` を足します)。検証用のデータには付けません。
+
 - 何日もかかるので、途中で止めてもかまいません。`Ctrl+C` を 1 回押すと、対局中の局が終わってから止まります。
   出力は追記なので、**同じコマンドをもう一度実行すれば続きから増やせます** (`--games` はその回に指す局数です。
   `--kifu-out` を付けていれば局番号が続きから振られ、ランダムな序盤も前回とは変わります)。
@@ -393,11 +406,11 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py ^
 #### 検証用のデータは別に作る
 
 学習の途中で「学習に使っていない局面」でどれだけ当たるかを見るために、検証用のデータを
-**別の seed** で少しだけ作ります。枝分かれ (`--output-branch`) は付けません。
+**別の seed** で少しだけ作ります。枝分かれ (`--output-branch`) と別の最善手の局面 (`--output-better`) は付けません。
 
 ```bat
 python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py ^
-  (ステップ 1 と同じオプション。ただし --output-branch と --branch-* は付けない) ^
+  (ステップ 1 と同じオプション。ただし --output-branch・--branch-*・--output-better は付けない) ^
   --output test_raw.psv --kifu-out test.jsonl --games 10000 --seed 4
 ```
 
@@ -410,15 +423,18 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py ^
 ```bat
 python C:\ShogiScripts\PsvTools\psv_check.py teacher.psv --kifu teacher.jsonl --target-games 2000000
 python C:\ShogiScripts\PsvTools\psv_check.py test_raw.psv --kifu test.jsonl
-python C:\ShogiScripts\PsvTools\psv_check.py branch.psv
+python C:\ShogiScripts\PsvTools\psv_check.py branch.psv --positions-only
+python C:\ShogiScripts\PsvTools\psv_check.py better.psv --positions-only
 ```
 
 最後に `結果: 問題は見つかりませんでした` と出れば OK です。
 局数・局面数・勝敗の割合・終局理由 (詰み・最大手数・千日手・入玉宣言) なども表示されます。
 
-- **`branch.psv` は「問題があります」と出ますが、これは正常です。**
-  枝分かれの局面は 1 局の続きではなく、1〜数局面ずつの切れ切れの局面なので、
-  対局のつながりを見る検査には当てはまりません (`--fix` もかけないでください)。
+- **`branch.psv`・`better.psv` には `--positions-only` を付けます。**
+  枝分かれの局面などは 1 局の続きではなく、1〜数局面ずつの切れ切れの局面なので、
+  対局のつながりを見る検査 (局数・勝敗の向き・次の局面とのつながり) には当てはまりません。
+  `--positions-only` を付けると、形式と局面ごとの検査 (局面の読み直し・指し手の合法性) だけをします
+  (付けないと「問題があります」と出ますが、壊れているわけではありません。`--fix` もかけないでください)。
 - 本当に問題があったときは `--fix` を付けると、問題のある対局を取り除いたファイルを**別名で**作ります
   (例: `teacher.fixed.psv`)。元のファイルは書き換えません。
 - 既定では 20 万局面を抜き出して cshogi で検査します。全局面を調べるなら `--sample 0` (時間がかかります)。
@@ -489,7 +505,7 @@ python C:\ShogiScripts\PsvTools\psv_exclude.py test_nomax.psv --exclude teacher_
   (それらは先にかけます)。
 
 ```bat
-python C:\ShogiScripts\PsvTools\psv_shuffle.py teacher_nomax.psv branch.psv -o train.psv ^
+python C:\ShogiScripts\PsvTools\psv_shuffle.py teacher_nomax.psv --eval-only branch.psv -o train.psv ^
   --seed 5 --memory-mib 16384 ^
   --dedup --dedup-mode trimmed --dedup-trim 10 --dedup-space winrate ^
   --dedup-result-prior K --dedup-mate-conflict last --dedup-scale S --dedup-result sample
@@ -502,6 +518,7 @@ python C:\ShogiScripts\PsvTools\psv_shuffle.py test_excl.psv -o test.psv ^
 
 | オプション | 意味 |
 |---|---|
+| `--eval-only` | 勝敗が実際の対局の結果でない PSV (`branch.psv` など)。評価値の平均には使い、勝敗には使わない (下の説明を参照) |
 | `--dedup` | 同じ局面を 1 つにまとめる |
 | `--dedup-mode trimmed --dedup-trim 10` | まとめるときの評価値は、上下 10% ずつを除いた平均にする |
 | `--dedup-space winrate` | 平均は評価値のままではなく、勝率に直してから取る |
@@ -512,6 +529,11 @@ python C:\ShogiScripts\PsvTools\psv_shuffle.py test_excl.psv -o test.psv ^
 - 一時ファイルを使うので、メモリより大きな PSV も処理できます。**入力の約 2 倍の空きディスク容量**が必要です。
 - `--dedup-result-prior` を使うと「BulletOu では λ=1.0 (勝敗項なし) を勧めます」と表示されます。
   重複局面の評価値に試合の勝率がもう入っているので、勝敗を二重に使わないためです。
+- **`--eval-only` には、勝敗欄が評価値の勝率で引いた値の PSV を書きます**
+  (`branch.psv`、`better.psv`、`psv_rescore.py` の `tree_rescored.psv` など。`--eval-only` のあとに並べ、ほかの入力には書きません)。
+  これらの局面も出力に入り、同じ局面の評価値の平均にも使いますが、本筋の局面と重なったときに
+  「試合の勝率」(`--dedup-result-prior`) や勝敗欄に混ざらないようにします。
+  混ざると、実際の対局の勝率が評価値の勝率の方へ薄まります。本筋と重ならなかった局面は、今までどおり引いた勝敗のまま出ます。
 
 ### ステップ 7: BulletOu で学習する
 
@@ -588,7 +610,7 @@ python C:\ShogiScripts\PsvTools\psv_exclude.py test_qs_raw.psv --exclude teacher
 python C:\ShogiScripts\PsvTools\psv_dup_stats.py teacher_qs.psv --out dup_main_qs.tsv ^
   --min-count 10 --top 0 --scale S --memory-mib 12288 --estimate-prior
 
-python C:\ShogiScripts\PsvTools\psv_shuffle.py teacher_qs.psv branch_qs.psv -o train_qs.psv ^
+python C:\ShogiScripts\PsvTools\psv_shuffle.py teacher_qs.psv --eval-only branch_qs.psv -o train_qs.psv ^
   --seed 7 --memory-mib 16384 ^
   --dedup --dedup-mode trimmed --dedup-trim 10 --dedup-space winrate ^
   --dedup-result-prior K --dedup-mate-conflict last --dedup-scale S --dedup-result sample
@@ -693,6 +715,7 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py D:\work\tree.w*.psv --output tree
   同じ局面が両方に入ることがあるので、検証用からは `psv_exclude.py` で学習用の局面を取り除きます)。
 - 学習に混ぜるときは、ステップ 6 の `psv_exclude.py` の `--exclude` に `tree_rescored.psv` も足します。
 - ほかの教師データと一緒に、ステップ 6 の `psv_shuffle.py` でまとめてシャッフルできます。
+  勝敗は評価値から引いた値なので、`--eval-only` の方に書きます (`--eval-only branch.psv tree_rescored.psv`)。
 
 ### ステップ 9 (追加): 進行度の分類器を作る (`psv_to_pack.py` → BulletOu `progress-train`)
 
@@ -747,6 +770,24 @@ rem → kif\game000000.kif, game000001.kif, ... ができる
 - `--game 12` のように局番号を指定すると、その局だけを変換します。
 - 各手に、対局時の評価値・解析値・PSV に採用した値がコメントとして入ります。
 
+**評価関数の FV_SCALE を推定する** (`psv_fit_scale.py --current-fv-scale --target-scale`)
+
+FV_SCALE が分からない (合っていない) 評価関数で少し自己対局して PSV を作り、評価値の尺度 S を測って、
+S をそろえたい値 C にするための FV_SCALE を `今の FV_SCALE × S / C` で求めます。
+
+```bat
+rem FV_SCALE=16 で 1 万局ほど自己対局した unknown.psv から、S を 600 にそろえる FV_SCALE を求める
+python C:\ShogiScripts\PsvTools\psv_fit_scale.py unknown.psv --sample 1000000000000 ^
+  --current-fv-scale 16 --target-scale 600 --report-dir report_unknown
+```
+
+- やねうら王の評価値は FV_SCALE に反比例するので、FV_SCALE を変えると S も同じ倍率で変わります。
+  ただし探索の結果も変わるので近似です。求めた FV_SCALE (近い整数) でもう一度生成して S を測り、C に近いか確かめてください。
+- S の信頼区間 (既定 200 回の選び直し)、offset も当てはめた S、手数の帯ごとの S も表示します。
+  信頼区間は、対局の順に並んだ (シャッフル前の) PSV で測ると正確です。
+- `--report-dir` を付けると、評価値の区間ごとの表 (calibration.csv)、手数の帯ごとの表 (phase.csv)、まとめ (summary.json)、
+  グラフ (calibration.png。`pip install matplotlib` が必要) を書き出します。
+
 **開始局面ファイルを作る** (`psv_dup_stats.py --startpos-out`)
 
 `--startpos-out` で出したファイルは、`yo_selfplay_psv.py --startpos-file` の開始局面としてそのまま使えます。
@@ -762,8 +803,8 @@ venv を `activate` し忘れていないか確認してください。入れて
 CPU が AVX2 に対応していない可能性があります。[4b](#4b-cshogi-を自分の-cpu-向けにビルドする-avx2-のない-cpu) の方法でビルドし直してください。
 
 **Q. `psv_check.py branch.psv` で「問題があります」と出る**
-正常です。枝分かれの PSV は対局のつながりがないので、対局の検査には当てはまりません。
-`psv_rescore.py` の出力も同じです (「指し手を指した局面が次のレコードの局面と違う」が出ます)。どちらも `--fix` は使わないでください。
+正常です。枝分かれの PSV は対局のつながりがないので、対局の検査には当てはまりません。`--positions-only` を付けて調べてください。
+`better.psv` と `psv_rescore.py` の出力も同じです。どれも `--fix` は使わないでください。
 
 **Q. `psv_dup_stats.py` や `psv_shuffle.py` で「ハッシュの衝突があったので…」と出る**
 正常です。同じ局面をまとめるときに、念のため確実な方法でやり直しているだけで、結果は変わりません。
