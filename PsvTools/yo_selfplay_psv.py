@@ -58,6 +58,17 @@ usinewgame は何もしないので、その場合は置換表も探索の履歴
     エンジンを起動する (異常終了やタイムアウトで起動し直す) たびに、そのファイルの末尾の書きかけのレコード
     (40 バイトに足りない部分) を切り落とすので、強制終了したあとも続けて追記できる。
     集めた局面は psv_rescore.py tree.w*.psv で探索し直す。
+    書き出す局面の選び方 (パッチを当てたやねうら王の USI オプション SearchTreeSampleMode):
+      Random     本家と同じ。評価関数を呼んだ局面 (静止探索を含む) を、それぞれ確率 SearchTreeSampleRate で書き出す
+      DepthLeaf  go depth N の探索の最後の反復で N 手先に来た局面 (王手の局面を除く) から、1 回の探索につき
+                 最大 SearchTreeSamplePerSearch 局面 (既定 1、0 なら全部) を無作為に選んで書き出す。
+                 SearchTreeSampleRate はその探索で書き出すかどうかの確率 (1 なら毎回)。
+                 例: --analysis-depth 8 --option SearchTreeSampleMode=DepthLeaf --option SearchTreeSampleRate=1
+                 なら、解析の探索 1 回につき 8 手先の局面を 1 つ書き出す
+    --tree-sample-searches: どの探索で集めるか。analysis = 解析の探索 (本筋の解析・枝分かれ局面の解析・
+      --output-better の子局面の解析。どれも --analysis-* の思考量) だけ、all = 対局・序盤の MultiPV を含むすべて。
+      既定の auto は、DepthLeaf なら analysis、Random なら all (以前と同じ)。対局の探索の間は
+      SearchTreeSampleRate を 0 にして止める (止めたり戻したりするのは切り替わるときだけ)。
 
 必要なもの: Python 3.15 (3.10 以降なら動く)。cshogi (``pip install cshogi``) が入っていれば盤面処理に自動で使う
 (合法手・千日手・PackedSfen の処理が約 50 倍速い)。入っていなければ標準ライブラリだけの純 Python 実装で動く。
@@ -278,6 +289,11 @@ class UsiEngine:
         # 最後に送った USI_OwnBook の値 (同じ値は送り直さない)。--option で指定していなければ未送信
         self.book_sent: str | None = dict(options).get("USI_OwnBook")
         self.ready = False  # isready を 1 回でも済ませたか
+        # 探索木の局面の収集 (start_sampling_engine が設定する)。sample_rate が None なら集めていない。
+        # sample_all: すべての探索で集める (False なら go の tree_sample=True の探索だけ)
+        self.sample_rate: str | None = None
+        self.sample_on = True  # 今エンジンに送ってある SearchTreeSampleRate が sample_rate か (False なら 0)
+        self.sample_all = True
         self.deadline: float | None = None  # この時刻を過ぎても応答がなければ見張りが強制終了する
         self.timed_out = False  # 見張りが時間切れで強制終了した
         self.last_time = 0.0  # 最後に readline で返した行を受け取った時刻 (time.monotonic)
@@ -413,11 +429,21 @@ class UsiEngine:
             self.ready = True
         self.send("usinewgame")
 
-    def go(self, position: str, go_args: str, extra_wait: float = 0.0) -> GoResult:
+    def set_tree_sample(self, on: bool) -> None:
+        """探索木の局面の収集を、次の探索で行うかどうか。変わるときだけ SearchTreeSampleRate を送る。"""
+        on = on or self.sample_all
+        if self.sample_rate is None or on == self.sample_on:
+            return
+        self.set_option(SAMPLE_RATE_OPT, self.sample_rate if on else "0")
+        self.sample_on = on
+
+    def go(self, position: str, go_args: str, extra_wait: float = 0.0, tree_sample: bool = False) -> GoResult:
         """go を送り、bestmove と評価値・消費時間を返す。
 
         extra_wait: --go-timeout に上乗せして待つ秒数 (持ち時間制で、その手に使ってよい時間を渡す)。
+        tree_sample: 解析の探索 (--tree-sample-searches analysis のとき、探索木の局面を集める探索)。
         """
+        self.set_tree_sample(tree_sample)
         self.send(f"{position}\ngo {go_args}")  # 局面と go を 1 回の書き込みで送る
         t_go = time.monotonic()
         last_exact: Score | None = None
@@ -453,6 +479,7 @@ class UsiEngine:
 
         bound 付きの行は使わない。探索が終わったら MultiPV を 1 に戻す (教師の評価値は MultiPV 1 で取る)。
         """
+        self.set_tree_sample(False)
         self.set_option("MultiPV", str(n))
         cands: dict[int, tuple[str, Score]] = {}
         wait = self.timeout
@@ -523,6 +550,8 @@ class UsiEngine:
 # 探索木の局面の収集 (ENABLE_SEARCH_TREE_SAMPLING 付きのやねうら王) の USI オプション
 SAMPLE_FILE_OPT = "SearchTreeSampleFile"
 SAMPLE_RATE_OPT = "SearchTreeSampleRate"
+SAMPLE_MODE_OPT = "SearchTreeSampleMode"  # パッチを当てたやねうら王だけ (Random / DepthLeaf)
+SAMPLE_PER_SEARCH_OPT = "SearchTreeSamplePerSearch"  # 同上
 SAMPLE_RECORD = 40
 
 
@@ -530,6 +559,18 @@ def sample_file_of(sp: "EngineSpec") -> Path | None:
     """その設定のエンジンが探索木の局面を書き出すファイル (指定がなければ None)。"""
     v = dict(sp.options).get(SAMPLE_FILE_OPT, "")
     return Path(v) if v else None
+
+
+def sample_mode_of(sp: "EngineSpec") -> str:
+    """その設定のエンジンの SearchTreeSampleMode (指定がなければ本家と同じ Random)。"""
+    return dict(sp.options).get(SAMPLE_MODE_OPT, "Random")
+
+
+def sample_all_searches(cfg: argparse.Namespace, sp: "EngineSpec") -> bool:
+    """--tree-sample-searches: すべての探索で集めるなら True、解析の探索だけなら False。"""
+    if cfg.tree_sample_searches == "auto":
+        return sample_mode_of(sp) != "DepthLeaf"
+    return cfg.tree_sample_searches == "all"
 
 
 def per_process_sample_spec(sp: "EngineSpec", wid: int, tag: str) -> tuple["EngineSpec", Path | None]:
@@ -571,6 +612,17 @@ def start_sampling_engine(sp: "EngineSpec", wid: int, tag: str, cfg: argparse.Na
         e.quit(force=True)
         raise EngineError(f"[{name}] {sp.path} には USI オプション {SAMPLE_FILE_OPT} がありません。"
                           "ENABLE_SEARCH_TREE_SAMPLING 付きでビルドしたやねうら王 (NNUE / SFNN 版) を使ってください")
+    opts = dict(sp.options)
+    for k in (SAMPLE_MODE_OPT, SAMPLE_PER_SEARCH_OPT):
+        if k in opts and k not in e.usi_options:
+            e.quit(force=True)
+            raise EngineError(f"[{name}] {sp.path} には USI オプション {k} がありません。"
+                              "追加パッチ (YaneuraOu-masterX-extra) を当てて ENABLE_SEARCH_TREE_SAMPLING 付きで"
+                              "ビルドしたやねうら王を使ってください")
+    if sample_path is not None:
+        e.sample_rate = opts.get(SAMPLE_RATE_OPT, "0")
+        e.sample_on = True  # 起動時の setoption で sample_rate を送ってある
+        e.sample_all = sample_all_searches(cfg, sp)
     return e
 
 
@@ -1602,7 +1654,7 @@ def analyze_game(engines: Engines, game: Game, go_args: str, use_book: bool, pas
         records = reversed(game.records) if backward else game.records
         for rec in records:
             side = side_of(rec)
-            res = engines[side].go(game.position_cmd(rec.move_index), go_args)
+            res = engines[side].go(game.position_cmd(rec.move_index), go_args, tree_sample=True)
             rec.analyses.append(res.score)
             rec.analysis_by.append(side)
             rec.analysis_moves.append(res.bestmove)
@@ -1722,7 +1774,7 @@ def branch_game(engines: Engines, game: Game, cfg: argparse.Namespace, rng: rand
             cside = side_of(crec.turn)
             best = ""
             for _ in range(cfg.branch_analysis_passes):
-                res = engines[cside].go(cpos, cfg.analysis_go_args)
+                res = engines[cside].go(cpos, cfg.analysis_go_args, tree_sample=True)
                 crec.analyses.append(res.score)
                 crec.analysis_by.append(cside)
                 best = res.bestmove
@@ -1803,7 +1855,7 @@ def better_game(engines: Engines, game: Game, cfg: argparse.Namespace) -> tuple[
         cside = side_of(crec.turn)
         best = ""
         for _ in range(cfg.better_analysis_passes):
-            res = engines[cside].go(cpos, cfg.analysis_go_args)
+            res = engines[cside].go(cpos, cfg.analysis_go_args, tree_sample=True)
             crec.analyses.append(res.score)
             crec.analysis_by.append(cside)
             best = res.bestmove
@@ -2698,9 +2750,39 @@ def check_sampling(cfg: argparse.Namespace) -> list[Path]:
         if not ok:
             log.warning("%sエンジンの %s が %r なので、探索木の局面は集まりません (0 より大きく 1 以下を指定してください)",
                         ja, SAMPLE_RATE_OPT, rate)
+        mode = sample_mode_of(sp)
+        if mode not in ("Random", "DepthLeaf"):
+            raise SystemExit(f"{SAMPLE_MODE_OPT} は Random か DepthLeaf を指定してください: {mode!r}")
         if base not in bases:
             bases.append(base)
     return bases
+
+
+def report_sampling(cfg: argparse.Namespace) -> None:
+    """探索木の局面の収集の設定を表示し、DepthLeaf で depth のない探索があれば警告する (思考量が決まってから呼ぶ)。"""
+    sides = ((BLACK, "先手用"), (WHITE, "後手用")) if cfg.separate_engines else ((BLACK, ""),)
+    for side, ja in sides:
+        sp = cfg.engine_specs[side]
+        if sample_file_of(sp) is None:
+            continue
+        mode = sample_mode_of(sp)
+        rate = dict(sp.options).get(SAMPLE_RATE_OPT, "0")
+        all_searches = sample_all_searches(cfg, sp)
+        has_analysis = cfg.analysis_passes > 0 or bool(cfg.output_branch) or bool(cfg.output_better)
+        if not all_searches and not has_analysis:
+            log.warning("%sエンジンは解析の探索だけで探索木の局面を集める設定ですが、解析をしない "
+                        "(--analysis-passes 0 で --output-branch / --output-better もない) ので、何も集まりません", ja)
+        if mode == "DepthLeaf":
+            used = [("解析", cfg.analysis_go_args)] if has_analysis else []
+            if all_searches:
+                used.append(("対局", cfg.play_go_args))
+            for what, ga in used:
+                if "depth" not in (ga or "").split():
+                    log.warning("%sエンジンは %s=DepthLeaf ですが、%sの探索 (go %s) は depth の指定がないので、"
+                                "探索木の局面は書き出されません", ja, SAMPLE_MODE_OPT, what, ga or "-")
+        log.info("%s探索木の局面: %s=%s, %s=%s%s, 集める探索: %s", f"{ja}エンジンの" if ja else "", SAMPLE_MODE_OPT, mode, SAMPLE_RATE_OPT, rate,
+                 f", {SAMPLE_PER_SEARCH_OPT}={dict(sp.options).get(SAMPLE_PER_SEARCH_OPT, '1')}" if mode == "DepthLeaf" else "",
+                 "すべて" if all_searches else "解析だけ")
 
 
 def sample_files(bases: list[Path]) -> list[Path]:
@@ -3081,6 +3163,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-in-check", action="store_true", help="王手されている局面を書き出さない")
     p.add_argument("--skip-mate-scores", action="store_true", help="詰みスコアの局面を書き出さない")
     p.add_argument("--skip-draw-games", action="store_true", help="引き分けの対局を書き出さない")
+    p.add_argument("--tree-sample-searches", choices=("auto", "analysis", "all"), default="auto",
+                   help="探索木の局面 (--option SearchTreeSampleFile=...) を集める探索。analysis: 解析の探索 "
+                        "(本筋・枝分かれ局面・--output-better の子局面) だけ。all: 対局と序盤の MultiPV も含むすべて。"
+                        "auto (既定): SearchTreeSampleMode=DepthLeaf なら analysis、Random なら all")
     p.add_argument("--go-timeout", type=float, default=None,
                    help="1 回の go で bestmove を待つ秒数 (省略時は無制限)。超えた対局は PSV にも棋譜にも書かず、"
                         "局数にも数えずにやり直す (エンジンは再起動する)。--play-clock / --play-fischer の対局中は、"
@@ -3264,6 +3350,9 @@ def main(argv: list[str] | None = None) -> int:
         log.warning("workers(%d) x threads(%d) = %d が論理 CPU 数 %d を超えています。"
                     "時間で思考量を決める場合 (movetime・持ち時間制) は 1 手あたりの探索量が減ります",
                     cfg.workers, cfg.threads, cfg.workers * cfg.threads, cpus)
+
+    if sample_bases:
+        report_sampling(cfg)
 
     def rescale_desc(r: tuple[float, float] | None) -> str:
         return f"換算 S={r[0]:g} → {r[1]:g} (×{r[1] / r[0]:.4f})" if r else "換算なし"

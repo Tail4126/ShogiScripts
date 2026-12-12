@@ -665,8 +665,9 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine sampling\YaneuraOu.e
 - `SearchTreeSampleFile` のない (`ENABLE_SEARCH_TREE_SAMPLING` なしでビルドした) やねうら王を指定すると、エラーで止まります。
   `SearchTreeSampleRate` を指定し忘れると (0 のままだと何も集まらないので) 警告が出ます。
 - 集まる局面の数は、だいたい「探索したノード数 × `SearchTreeSampleRate`」より少なめです (評価関数を呼ばないノードもあるため)。
-  **ファイルはとても大きくなります。** 対局 depth 5・解析 depth 8 (枝分かれあり) で試したところ、Rate 0.001 で
-  本筋の教師 1 局面あたり 50 局面ほど (1 局あたり 7000 局面ほど、約 0.3 MB) 集まりました。
+  **評価関数や枝分かれの設定で大きく変わり、ファイルがとても大きくなることがあります。** 対局 depth 5・解析 depth 8 (枝分かれあり) で
+  試したところ、Rate 0.001 で本筋の教師 1 局面あたり、ある試験では 50 局面ほど (1 局あたり 7000 局面ほど、約 0.3 MB)、
+  Sirius の評価関数 (CYF) で 4 局だけ試したときは 1.8 局面ほど (うち対局の探索の分が 3 割ほど) でした。
   まず `--games 1000` くらいで試し、終了時の「探索木の局面: … 局面」から、本番の局数での量を見積もって Rate を決めてください
   (例: 1 局あたり 7000 局面 @0.001 で、200 万局から 1 億局面ほしいなら 0.001 × 1億 ÷ (7000 × 200万) ≈ 0.000007)。
   `0.000007` のような小さい値や `7e-6` の書き方も使えます。
@@ -674,6 +675,35 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine sampling\YaneuraOu.e
   同じファイルを 2 つ以上のエンジンで同時に使わないでください。
 - 書き出されるレコードの評価値は**探索なしの静的評価**で、指し手は空 (0)、勝敗は 0 (不明) です。
   同じ局面がたくさん重複し、駒の取り合いの途中の局面も多いので、そのままでは教師データに向きません。
+
+**局面の選び方 `SearchTreeSampleMode=DepthLeaf` (やねうら王の追加パッチ `YaneuraOu-masterX-extra` が必要)**
+
+既定の `Random` (本家と同じ) は、評価関数を呼んだ局面をそれぞれ確率 Rate で書き出すので、静止探索 (駒の取り合い) の局面が多く、
+局面の難しさで量がばらつきます。`DepthLeaf` にすると、`go depth N` の探索の最後の反復で **root から N 手目に来た局面**だけを候補にし、
+1 回の探索につき `SearchTreeSamplePerSearch` 局面 (既定 1、`0` なら全部) を無作為に選んで書き出します。
+`SearchTreeSampleRate` は「その探索で書き出すかどうか」の確率になります (`1` なら毎回)。
+
+```bat
+python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine sampling\YaneuraOu.exe ^
+  --option EvalDir=eval --option SearchTreeSampleFile=D:\work\tree.psv ^
+  --option SearchTreeSampleMode=DepthLeaf --option SearchTreeSampleRate=1 ^
+  --output teacher.psv --games 1000 --workers 8 --threads 1 --play-depth 5 --analysis-depth 8
+```
+
+- この例では、**解析の探索 (depth 8) 1 回につき 8 手先の局面を 1 つ**書き出します。対局の探索 (depth 5) からは書き出しません。
+- `yo_selfplay_psv.py` の `--tree-sample-searches` で、集める探索を選べます。
+  `analysis` は解析の探索 (本筋の解析・枝分かれ局面の解析・`--output-better` の子局面の解析。どれも `--analysis-*` の思考量) だけ、
+  `all` は対局と序盤の MultiPV、枝分かれの候補を探す MultiPV も含むすべてです。
+  既定の `auto` は、`DepthLeaf` なら `analysis`、`Random` なら `all` (以前と同じ) です。
+  対局の探索の間は、エンジンの `SearchTreeSampleRate` を 0 にして止めます (切り替わるときだけ `setoption` を送ります)。
+- 量の目安: 解析の探索 1 回につき 0.9〜1 局面です (置換表が効いて N 手目まで来ない探索もあるため)。
+  解析の探索の回数は、ログの「書出N局面」「枝N局面」「別解N局面」の合計です。Sirius で 4 局試したときは、
+  解析の探索 673 回から 638 局面 (本筋の教師 1 局面あたり 1.3 局面) で、`Random` の Rate 0.001 の 7 割ほどでした。
+  同じ探索の中での重複はなく、本筋・枝分かれ・別解の局面と同じものは 1% ほどでした。
+- 王手の局面は書き出しません (`Random` も同じ)。評価値は静的評価値です。N 手目は駒の取り合いの途中のこともあるので、
+  静的評価値の絶対値は `Random` より大きめに出ます (上の試験では |評価値| > 2000 が 39%、`Random` は 28%)。探索し直す (下の 2.) ので問題ありません。
+- `depth` を指定しない思考量 (`--analysis-nodes` など) の探索からは何も書き出しません (始めに警告が出ます)。
+- 追加パッチを当てていないやねうら王に `SearchTreeSampleMode` を指定すると、エラーで止まります。
 
 **2. 調べて、探索し直す** (`psv_rescore.py`)
 
