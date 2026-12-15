@@ -10,7 +10,8 @@
 - 局面の一致は PackedSfen (盤面・持ち駒・手番の 32 バイト) で見る。手数 (gamePly)・評価値・指し手・勝敗は見ない。
   違う手順で同じ局面になったもの (手順前後) も同じ局面として取り除く。
 - テストの PSV をメモリに読み、学習用の PSV は順に読むだけなので、学習用が何 GB あってもメモリはテストの大きさ程度で済む
-  (テスト 125 万局面なら 200MB ほど)。
+  (テスト 125 万局面なら 200MB ほど)。テストが --memory-mib (既定 4096) に収まらないほど大きいときは、
+  局面のハッシュでテストをいくつかの組に分けて、組ごとに学習用の PSV を読み直して比べる (結果は同じ)。
 - 出力の局面の並びは入力のまま (取り除いた局面を詰めるだけ)。シャッフル (psv_shuffle.py) の前にかける。
   局の途中の局面が抜けるので、出力を psv_check.py・psv_drop_maxmoves.py に通すと局の区切りがずれる。それらは先にかける。
 - qsearch_psv をかけた PSV どうしで比べるときは、qsearch 後のファイルどうしで比べる (qsearch で局面が変わるため)。
@@ -24,6 +25,7 @@ from __future__ import annotations
 import argparse
 import glob
 import logging
+import math
 import os
 import sys
 import time
@@ -204,6 +206,107 @@ class TestKeys:
         return found
 
 
+TEST_BYTES_PER_RECORD = 200  # テストの局面 1 つを調べるのに使うメモリの見積もり (np.unique などの作業用を含む)
+
+
+def exclude_multipass(test_path: Path, n_test: int, excludes: list[Path], counts: list[int], passes: int,
+                      args: argparse.Namespace) -> int:
+    """テストの PSV がメモリに入らないとき: 局面のハッシュでテストを passes 個に分け、1 つずつ学習用の PSV と比べる。
+
+    同じ局面は必ず同じ組に入るので、結果は一度に比べたときと同じ。学習用の PSV は組の数だけ読み直す。
+    取り除く局面は 1 局面 1 bit の表で覚え、最後にテストを先頭から読み直して書き出す。"""
+    drop_bits = np.zeros((n_test + 7) // 8, dtype=np.uint8)
+    per_file = [0] * len(excludes)
+    n_unique = n_found = 0
+    t0 = time.monotonic()
+    buf = np.empty((CHUNK, RECORD), dtype=np.uint8)
+    for k in range(passes):
+        # この組に入るテストの局面を集める
+        parts, idxs = [], []
+        with open(test_path, "rb", buffering=0) as f:
+            for lo in range(0, n_test, CHUNK):
+                blk = buf[:min(CHUNK, n_test - lo)]
+                read_exact(f, blk)
+                m = (sfen_hash(sfen_words(blk)) % np.uint64(passes)) == k
+                parts.append(blk[m].copy())
+                idxs.append(np.flatnonzero(m) + lo)
+        test = np.concatenate(parts)
+        tidx = np.concatenate(idxs)
+        del parts, idxs
+        if len(test) == 0:
+            continue
+        keys = TestKeys(test)
+        del test
+        n_unique += keys.n
+        found_any = np.zeros(keys.n, dtype=bool)
+        for i, (path, n) in enumerate(zip(excludes, counts)):
+            found_here = np.zeros(keys.n, dtype=bool)
+            with open(path, "rb", buffering=0) as f:
+                for lo in range(0, n, CHUNK):
+                    block = buf[:min(CHUNK, n - lo)]
+                    read_exact(f, block)
+                    words = sfen_words(block)
+                    sel = np.flatnonzero((sfen_hash(words) % np.uint64(passes)) == k)  # この組の局面だけ比べる
+                    hit = keys.match(np.ascontiguousarray(words[sel]))
+                    if len(hit):
+                        found_here[hit] = True
+            per_file[i] += int(found_here.sum())
+            found_any |= found_here
+        n_found += int(found_any.sum())
+        drop_idx = np.sort(tidx[found_any[keys.inverse]])
+        if len(drop_idx):
+            byte = drop_idx >> 3
+            bit = np.left_shift(np.uint8(1), (drop_idx & 7).astype(np.uint8))
+            st = np.flatnonzero(np.concatenate(([True], byte[1:] != byte[:-1])))
+            drop_bits[byte[st]] |= np.bitwise_or.reduceat(bit, st)
+        del keys, found_any, tidx, drop_idx
+        log.info("  %d/%d 組目まで比べました (%.0fs)", k + 1, passes, time.monotonic() - t0)
+
+    edges = list(PLY_BANDS) + [None]
+    band_n = np.zeros(len(edges) - 1, dtype=np.int64)
+    band_d = np.zeros(len(edges) - 1, dtype=np.int64)
+    n_drop = 0
+    out = None
+    tmp = None
+    if not args.dry_run:
+        tmp = args.output.with_name(args.output.name + ".tmp")
+        out = open(tmp, "wb")
+    try:
+        with open(test_path, "rb", buffering=0) as f:
+            for lo in range(0, n_test, CHUNK):
+                blk = buf[:min(CHUNK, n_test - lo)]
+                read_exact(f, blk)
+                d = np.unpackbits(drop_bits[lo >> 3:(lo + len(blk) + 7) >> 3], bitorder="little")[:len(blk)].astype(bool)
+                n_drop += int(d.sum())
+                ply = np.ascontiguousarray(blk[:, PLY_OFS:PLY_OFS + 2]).view("<u2").ravel()
+                band = np.searchsorted(np.array(PLY_BANDS), ply, side="right") - 1  # 1 手未満は -1 (どの帯にも入れない)
+                ok = band >= 0
+                band_n += np.bincount(band[ok], minlength=len(band_n))
+                band_d += np.bincount(band[ok & d], minlength=len(band_d))
+                if out is not None:
+                    out.write(blk[~d].tobytes())
+    finally:
+        if out is not None:
+            out.close()
+    n_keep = n_test - n_drop
+    for path, c in zip(excludes, per_file):
+        log.info("  %s に出てくるテストの局面: %s (異なる局面の %.1f%%)", path.name, f"{c:,}", 100 * c / max(1, n_unique))
+    log.info("取り除く: %s 局面 (%.1f%%)、異なる局面 %s (%.1f%%)  → 残り %s 局面",
+             f"{n_drop:,}", 100 * n_drop / n_test, f"{n_found:,}", 100 * n_found / max(1, n_unique), f"{n_keep:,}")
+    for b, (lo, hi) in enumerate(zip(edges[:-1], edges[1:])):
+        if band_n[b]:
+            log.info("  %-10s テスト %10s 局面のうち %10s を取り除く (%5.1f%%)",
+                     band_label(lo, hi), f"{int(band_n[b]):,}", f"{int(band_d[b]):,}", 100 * band_d[b] / band_n[b])
+    if args.dry_run:
+        log.info("--dry-run なので書き出しません")
+        return 0
+    if n_keep == 0:
+        log.warning("テストの局面がすべて学習用に含まれていたので、空のファイルを書き出します")
+    os.replace(tmp, args.output)
+    log.info("完了: %s 局面 → %s (%s bytes)", f"{n_keep:,}", args.output, f"{n_keep * RECORD:,}")
+    return 0
+
+
 def band_label(lo: int, hi: int | None) -> str:
     return f"{lo}〜{hi - 1} 手" if hi is not None else f"{lo} 手〜"
 
@@ -220,6 +323,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="学習用の PSV のパスを 1 行に 1 つ書いたテキストファイル (psv_dup_stats.py の --input-list と同じ書き方)")
     p.add_argument("-o", "--output", type=Path, default=None, help="出力の PSV (例: test_excl.psv)")
     p.add_argument("--dry-run", action="store_true", help="数えて表示するだけで、書き出さない")
+    p.add_argument("--memory-mib", type=int, default=4096,
+                   help="テストの局面を調べるのに使うメモリの目安 (MiB。1 局面 200 バイトほど)。テストがこれに収まらなければ、"
+                        "局面のハッシュでいくつかの組に分けて比べる (学習用の PSV を組の数だけ読み直す)")
     p.add_argument("--force", action="store_true", help="出力ファイルが既にあっても上書きする")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
@@ -242,6 +348,14 @@ def main(argv: list[str] | None = None) -> int:
     n_test = record_count(args.test)
     if n_test == 0:
         raise SystemExit(f"テストの PSV に局面がありません: {args.test}")
+    passes = max(1, math.ceil(n_test * TEST_BYTES_PER_RECORD / (args.memory_mib * 2**20)))
+    if passes > 1:
+        counts = [record_count(x) for x in excludes]
+        total = sum(counts)
+        log.info("テスト %s: %s 局面 (--memory-mib %d に収まらないので、局面のハッシュで %d 組に分けて比べます。"
+                 "学習用の PSV を %d 回読みます)", args.test.name, f"{n_test:,}", args.memory_mib, passes, passes)
+        log.info("学習用 %d ファイル, %s 局面 (%.2f GiB)", len(excludes), f"{total:,}", total * RECORD / 2**30)
+        return exclude_multipass(test_path, n_test, excludes, counts, passes, args)
     test = np.empty((n_test, RECORD), dtype=np.uint8)
     with open(args.test, "rb", buffering=0) as f:
         read_exact(f, test)

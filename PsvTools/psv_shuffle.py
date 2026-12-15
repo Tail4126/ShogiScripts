@@ -63,6 +63,13 @@ game_result の決め方 (``--dedup-result``):
     (以前は 32 バイトのキーで 4 回の並べ替え) にした。ハッシュが衝突したら以前の方法でやり直すので結果は同じ
   - 入力は確保済みのバッファへ直接読む (毎回大きな配列を確保し直さない)
 
+大きな入力 (数十億局面):
+  - 一時ファイルは同時に 900 個までにする。それより多くのバケットが要るとき (入力がとても大きいか --memory-mib が
+    小さいとき) は、900 個に分けてから、それぞれをさらに小分けにして処理する (以前はエラーで止まっていた)
+  - --dedup で同じ局面がとても多い (序盤の局面が対局の数だけ出るなど) と、そのバケットだけが大きくなる。
+    予定の 1.5 倍を超えたバケットは、別のハッシュでさらに小分けにしてから処理する。それでも小さくならない
+    (1 つの局面ばかりの) ときは、そのまま 1 度に処理する (1 局面あたり約 80 バイト。6,500 万回出る局面で約 5 GB)
+  - 偏りのない普通の入力では、同じ seed なら以前の版と同じ出力になる
 必要なディスク容量: 一時ファイル + 出力で入力合計のおよそ 2 倍。
 入力は *.psv のようなワイルドカードでも指定できる (Windows のコマンドプロンプト向け)。
 生成中のファイルで末尾のレコードが書きかけ (サイズが 40 の倍数でない) のときは、その書きかけ分を無視する。
@@ -605,9 +612,52 @@ def shuffle_in_memory(inputs: list[Path], counts: list[int], output: Path, rng: 
     return n_in, len(arr)
 
 
+RESPLIT_SLACK = 1.5  # バケットが予定の大きさのこの倍を超えたら、さらに分けてから処理する
+MAX_OPEN_BUCKETS = 900  # 同時に開く一時ファイルの数の上限 (OS のファイル数の上限に収める)
+
+
+def split_bucket(path: Path, size: int, k: int, dedup: bool, seed: int, level: int,
+                 rng: np.random.Generator, buf_records: int) -> tuple[list[Path], np.ndarray]:
+    """バケットの一時ファイルを k 個にさらに分ける (同じ局面は同じ小分けに入る。--dedup でないときは乱数で分ける)。
+
+    小分けの中の順番は元のバケットの中の順番 (入力の順) のまま。元のファイルは消す。"""
+    sub_paths = [path.with_name(f"{path.stem}_{j:03d}.bin") for j in range(k)]
+    sizes = np.zeros(k, dtype=np.int64)
+    files = [open(q, "wb") for q in sub_paths]
+    try:
+        buf = np.empty((max(1, min(buf_records, size)), RECORD), dtype=np.uint8)
+        wbuf = np.empty((WRITE_CHUNK, RECORD), dtype=np.uint8)
+        with open(path, "rb", buffering=0) as f:
+            done = 0
+            while done < size:
+                n = min(len(buf), size - done)
+                chunk = buf[:n]
+                read_exact(f, chunk)
+                if dedup:
+                    # 1 段目と違う seed のハッシュで分ける (1 段目のバケットの中ではハッシュの剰余がそろっているため)
+                    ids = (sfen_hash(chunk, (seed + 0x9E3779B97F4A7C15 * level) & MASK64) % np.uint64(k)).astype(np.uint16)
+                else:
+                    ids = rng.integers(0, k, size=n).astype(np.uint16)
+                order = np.argsort(ids, kind="stable")
+                cnt = np.bincount(ids, minlength=k)
+                bounds = np.zeros(k + 1, dtype=np.int64)
+                np.cumsum(cnt, out=bounds[1:])
+                sizes += cnt
+                for j in np.flatnonzero(cnt).tolist():
+                    write_rows(files[j], chunk, order[bounds[j]:bounds[j + 1]], wbuf)
+                done += n
+    finally:
+        for fp in files:
+            fp.close()
+    path.unlink()
+    return sub_paths, sizes
+
+
 def shuffle_external(inputs: list[Path], counts: list[int], output: Path, rng: np.random.Generator,
                      dedup: DedupFn | None, seed: int, n_buckets: int, chunk_records: int,
-                     tmpdir: Path, eval_only: set[Path] | None = None) -> tuple[int, int]:
+                     tmpdir: Path, eval_only: set[Path] | None = None, budget_records: int | None = None) -> tuple[int, int]:
+    """budget_records: 1 回にメモリで処理してよいレコード数の目安。バケットがこの RESPLIT_SLACK 倍を超えたら
+    (同じ局面がとても多い --dedup や、バケットの数を上限で抑えたとき)、さらに小分けにしてから処理する。"""
     n_in = n_out = 0
     bucket_sizes = np.zeros(n_buckets, dtype=np.int64)
     with tempfile.TemporaryDirectory(prefix="psv_shuffle_", dir=tmpdir) as td:
@@ -650,25 +700,51 @@ def shuffle_external(inputs: list[Path], counts: list[int], output: Path, rng: n
             for f in files:
                 f.close()
 
-        # パス 2: バケットごとにシャッフルして出力。読み込み用のバッファは最大のバケットに合わせて 1 回だけ確保する
+        # パス 2: バケットごとにシャッフルして出力。読み込み用のバッファは最大のバケットに合わせて確保する
+        # (大きすぎるバケットはさらに小分けにするので、予定の RESPLIT_SLACK 倍まで。小分けにできないほど
+        #  同じ局面が多いときだけ、その大きさに広げる)
+        limit = int(budget_records * RESPLIT_SLACK) if budget_records else None
         order = rng.permutation(n_buckets)  # バケットの出力順もランダムにする
-        bbuf = np.empty((int(bucket_sizes.max()), RECORD), dtype=np.uint8)
+        cap = int(bucket_sizes.max()) if limit is None else min(int(bucket_sizes.max()), limit)
+        state = {"bbuf": np.empty((max(1, cap), RECORD), dtype=np.uint8), "n_out": 0, "resplit": 0, "big": 0}
+
+        def process(bp: Path, size: int, level: int, out) -> None:
+            if limit is not None and size > limit and level < 4:
+                k = min(MAX_OPEN_BUCKETS, max(2, math.ceil(size / budget_records)))
+                subs, sub_sizes = split_bucket(bp, size, k, dedup is not None, seed, level + 1, rng, chunk_records)
+                state["resplit"] += 1
+                # 小分けにしても小さくならない (同じ局面がほとんど) なら、それ以上は分けない
+                next_level = level + 1 if int(sub_sizes.max()) < 0.9 * size else 4
+                for j in rng.permutation(k).tolist():
+                    process(subs[j], int(sub_sizes[j]), next_level, out)
+                return
+            if size > len(state["bbuf"]):
+                state["big"] = max(state["big"], size)
+                state["bbuf"] = None
+                state["bbuf"] = np.empty((size, RECORD), dtype=np.uint8)
+            arr = state["bbuf"][:size]
+            read_records_into(bp, arr)
+            if dedup is not None:
+                arr = dedup(arr)
+            if eval_only:
+                arr[:, EVAL_ONLY_OFS] = 0
+            perm = rng.permutation(len(arr))
+            write_permuted(out, arr, perm)
+            state["n_out"] += len(arr)
+            del arr, perm
+            bp.unlink()
+
         with open(output, "wb") as out:
             for k, b in enumerate(order, 1):
-                bp = bucket_paths[b]
-                arr = bbuf[:int(bucket_sizes[b])]
-                read_records_into(bp, arr)
-                if dedup is not None:
-                    arr = dedup(arr)
-                if eval_only:
-                    arr[:, EVAL_ONLY_OFS] = 0
-                perm = rng.permutation(len(arr))
-                write_permuted(out, arr, perm)
-                n_out += len(arr)
-                del arr, perm
-                bp.unlink()
+                process(bucket_paths[b], int(bucket_sizes[b]), 0, out)
                 if k % max(1, n_buckets // 20) == 0 or k == n_buckets:
                     log.info("シャッフル出力: %d/%d バケット %.0fs", k, n_buckets, time.monotonic() - t0)
+        n_out = state["n_out"]
+        if state["resplit"]:
+            log.info("大きすぎるバケット %d 個は、さらに小分けにして処理しました", state["resplit"])
+        if state["big"]:
+            log.warning("同じ局面がとても多いバケットがあり、%d 局面 (%.1f GiB) を 1 度にメモリで処理しました",
+                        state["big"], state["big"] * RECORD / 2**30)
     return n_in, n_out
 
 
@@ -807,15 +883,20 @@ def main(argv: list[str] | None = None) -> int:
         else:
             # 1 バケットの処理でも上と同じ倍率のメモリを使うので、1 バケットを mem / factor 以下にする
             n_buckets = max(2, math.ceil(total_bytes * factor / mem))
-            if n_buckets > 900:  # 一時ファイルを同時に開くので OS のファイル数上限 (Linux 既定 1024) に収める
-                raise SystemExit(f"バケット数 {n_buckets} が多すぎます。--memory-mib を増やしてください")
+            # 一時ファイルを同時に開くので、バケットは OS のファイル数の上限 (Linux 既定 1024) に収まる数にする。
+            # それより多く要るとき (入力がとても大きいか --memory-mib が小さいとき) は、パス 2 でバケットを
+            # さらに小分けにする (以前はエラーで止まっていた)
+            budget_records = max(1, mem // factor // RECORD)
+            if n_buckets > MAX_OPEN_BUCKETS:
+                log.info("バケットが %d 個要るので、%d 個に分けてから、それぞれをさらに小分けにします", n_buckets, MAX_OPEN_BUCKETS)
+                n_buckets = MAX_OPEN_BUCKETS
             chunk_records = max(1024, mem // 4 // RECORD)
             tmpdir = (args.tmpdir or output.parent).resolve()
             tmpdir.mkdir(parents=True, exist_ok=True)  # 無ければ作る
             log.info("外部シャッフル: %d バケット (1 バケット約 %.0f MiB), 一時ディレクトリ %s",
                      n_buckets, total_bytes / n_buckets / 2**20, tmpdir)
             n_in, n_out = shuffle_external(inputs, counts, tmp_out, rng, dedup, seed, n_buckets,
-                                           chunk_records, tmpdir, eval_only)
+                                           chunk_records, tmpdir, eval_only, budget_records)
         os.replace(tmp_out, output)
     except MemoryError:
         tmp_out.unlink(missing_ok=True)

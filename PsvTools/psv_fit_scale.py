@@ -41,6 +41,8 @@ FV_SCALE の推定 (--current-fv-scale F --target-scale C):
   (BulletOu の学習と同じく局面ごとに数える)、scipy は使わない)
 
 S の探索は、同じ (評価値, 勝敗) の局面をまとめてから行う (結果は同じで、数十倍速い)。
+抜き出した局面は 1 つ 150 バイトほどメモリを使うので、--sample が --memory-mib (既定 4096、約 2,800 万局面) に
+収まらないときは、収まる数を一様に抜き出す (数十億局面に --sample 1000000000000 を付けても落ちない)。
 
 必要なもの: Python 3.15 (3.10 以降なら動く), ``pip install numpy``
            (グラフを書くときだけ ``pip install matplotlib``)
@@ -156,7 +158,16 @@ def load_sample(paths: list[Path], n: int, rng: np.random.Generator) -> tuple[np
     if total == 0:
         raise SystemExit("局面が 1 つもありません")
     take = min(n, total)
-    idx = np.sort(rng.choice(total, size=take, replace=False))
+    if total <= (1 << 26) or take <= total // 50:
+        idx = np.sort(rng.choice(total, size=take, replace=False))  # 以前の版と同じ選び方
+    elif take >= total:
+        idx = np.arange(total, dtype=np.int64)
+    else:
+        # numpy の choice は、この場合 total 個の配列を作る (80 億局面なら 64 GB) ので、take 個分のメモリで選ぶ
+        got = np.empty(0, dtype=np.int64)
+        while len(got) < take:
+            got = np.union1d(got, rng.integers(0, total, size=int((take - len(got)) * 1.1) + 16))
+        idx = np.sort(rng.choice(got, size=take, replace=False))
     out = []
     offset = 0
     for p, size in zip(paths, sizes):
@@ -197,6 +208,7 @@ def cross_entropy(scores: np.ndarray, target: np.ndarray, s: float, weight: np.n
 
 
 FIT_LO, FIT_HI = 10.0, 20000.0  # S を探す範囲
+BYTES_PER_SAMPLE = 160  # 抜き出した局面 1 つあたりのメモリ (実測で約 150 バイト)
 
 
 def compress(scores: np.ndarray, target: np.ndarray):
@@ -390,6 +402,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="入力 PSV のパスを 1 行に 1 つ書いたテキストファイル (何個でも可、複数回指定可)。"
                         "相対パスはこのファイルのあるフォルダから見た位置。例: dir /b /s *.psv > list.txt")
     p.add_argument("--sample", type=int, default=2_000_000, help="推定に使う局面数の上限 (無作為抽出)")
+    p.add_argument("--memory-mib", type=int, default=4096,
+                   help=f"使ってよいメモリの目安 (MiB)。抜き出す局面は 1 つ {BYTES_PER_SAMPLE} バイトほど使うので、"
+                        "--sample がこれに収まらなければ収まる数に減らす (既定で約 2,800 万局面)")
     p.add_argument("--min-ply", type=int, default=1, help="gamePly がこれ未満の局面は使わない")
     p.add_argument("--max-ply", type=int, default=None, help="gamePly がこれより大きい局面は使わない (省略時は制限なし)")
     p.add_argument("--max-abs", type=int, default=SCORE_LIMIT,
@@ -416,6 +431,8 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     if args.sample < 1000:
         raise SystemExit("--sample は 1000 以上を指定してください")
+    if args.memory_mib < 64:
+        raise SystemExit("--memory-mib は 64 以上を指定してください")
     if args.skip_draws:
         args.draws = "skip"
     if (args.current_fv_scale is None) != (args.target_scale is None):
@@ -432,7 +449,16 @@ def main(argv: list[str] | None = None) -> int:
 
     rng = np.random.default_rng(args.seed)
     paths = collect_inputs(args.inputs, args.input_list, lambda m: print(f"注意: {m}", file=sys.stderr))
-    arr, rec_idx = load_sample(paths, args.sample, rng)
+    cap = max(1000, args.memory_mib * 2**20 // BYTES_PER_SAMPLE)
+    n_sample = args.sample
+    if n_sample > cap:
+        n_total = sum(p.stat().st_size // RECORD for p in paths)
+        if n_total > cap:
+            print(f"注意: --sample {n_sample:,} はメモリ (--memory-mib {args.memory_mib}) に収まらないので、"
+                  f"{cap:,} 局面を一様に抜き出して推定します (S の推定にはこれで十分です。"
+                  f"1 局面あたり {BYTES_PER_SAMPLE} バイトほど使います)", file=sys.stderr)
+        n_sample = cap
+    arr, rec_idx = load_sample(paths, n_sample, rng)
     scores = np.ascontiguousarray(arr[:, 32:34]).view("<i2").ravel().astype(np.float64)
     ply = np.ascontiguousarray(arr[:, 36:38]).view("<u2").ravel()
     raw_result = arr[:, 38].view(np.int8)
