@@ -395,7 +395,8 @@ class ScanStats:
         self.n_result += int(np.count_nonzero(recs["result"]))
 
 
-def print_analysis(inp: Inputs, st: ScanStats, dd: DedupScan | None, dedup_note: str = "") -> None:
+def print_analysis(inp: Inputs, st: ScanStats, dd: DedupScan | None, dedup_note: str = "",
+                   expect_games: bool = False) -> None:
     total = inp.total
     print(f"入力 {len(inp.paths)} ファイル / {total:,} レコード ({total * RECORD / 2**30:.2f} GiB)")
     for p, t in zip(inp.paths, inp.tails):
@@ -419,7 +420,7 @@ def print_analysis(inp: Inputs, st: ScanStats, dd: DedupScan | None, dedup_note:
     vals = np.abs(np.arange(65536, dtype=np.int32) - 32768)
     print("  |静的評価| : " + "  ".join(f">={t}:{int(st.score_hist[vals >= t].sum()) / total:.1%}"
                                        for t in (500, 1000, 2000, 3000, 10000)))
-    if st.n_move or st.n_result:
+    if (st.n_move or st.n_result) and not expect_games:
         print(f"注意: 指し手 ({st.n_move / total:.1%}) や勝敗 ({st.n_result / total:.1%}) が入ったレコードがあります。"
               "サンプリングの PSV ではなく、普通の教師の PSV が混ざっていませんか")
 
@@ -837,7 +838,9 @@ class Worker:
                     continue
                 out.pairs.append((int(r["score"]), raw))  # 静的評価との比較は換算前の値で
             result = 0
-            if cfg.result_scale is not None:
+            if cfg.keep_result:
+                result = int(r["result"])  # 入力の勝敗のまま (kifu_to_psv.py で変換した対局など)
+            elif cfg.result_scale is not None:
                 # 局面と --seed だけで決まる乱数 (--workers の数や再開によらず同じ勝敗になる)
                 key = hashlib.blake2b(sfen_bytes + cfg.seed.to_bytes(8, "little", signed=True), digest_size=8)
                 result = ysp.sample_result(value, cfg.result_scale, random.Random(int.from_bytes(key.digest())))
@@ -963,6 +966,9 @@ def build_parser() -> argparse.ArgumentParser:
     o.add_argument("--score-rescale", type=ysp.parse_rescale, default=None, metavar="S:S2",
                    help="探索の評価値を、勝率の係数 S の尺度から S2 の尺度に換算して書き出す (評価値 × S2 / S。"
                         "詰みと優等局面 / 劣等局面の値はそのまま)。yo_selfplay_psv.py の --score-rescale と同じ値にする")
+    o.add_argument("--keep-result", action="store_true",
+                   help="game_result を入力のまま書く (kifu_to_psv.py で変換した対局の PSV など、本当の勝敗が入った入力用。"
+                        "同じ局面の勝敗を全部残すには --no-dedup も付ける)")
     o.add_argument("--result-scale", type=float, default=None, metavar="S",
                    help="game_result を、勝率 1 / (1 + exp(-評価値 / S)) で引いた勝ち (1) / 負け (-1) にする "
                         "(詰みは符号で決める)。S は学習の wrm_target_scaling (--score-rescale 後の単位)。"
@@ -1015,7 +1021,9 @@ def main(argv: list[str] | None = None) -> int:
     cfg.score_factor = cfg.score_rescale[1] / cfg.score_rescale[0] if cfg.score_rescale else 1.0
     if cfg.result_scale is not None and not (cfg.result_scale > 0 and math.isfinite(cfg.result_scale)):
         raise SystemExit("--result-scale は正の値を指定してください")
-    if cfg.result_scale is None:
+    if cfg.keep_result and cfg.result_scale is not None:
+        raise SystemExit("--keep-result と --result-scale は一緒には使えません")
+    if cfg.result_scale is None and not cfg.keep_result:
         log.warning("--result-scale がないので、game_result はすべて 0 (引き分け) になります。学習で勝敗を混ぜるなら、"
                     "学習の wrm_target_scaling と同じ値を --result-scale に指定してください")
     # yo_selfplay_psv.py と同じ USI オプションの組み立て (MultiPV=1、定跡なし、など)。
@@ -1051,7 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
         "write": {"score_unit": cfg.score_unit, "skip_mate_scores": cfg.skip_mate_scores,
                   "max_abs_score": cfg.max_abs_score, "skip_in_check": cfg.skip_in_check,
                   "score_rescale": list(cfg.score_rescale) if cfg.score_rescale else None,
-                  "result_scale": cfg.result_scale},
+                  "result_scale": cfg.result_scale, "keep_result": cfg.keep_result},
         "done_chunks": 0, "output_bytes": 0, "stats": new_stats(),
     }
     not_same = (f"{prog_path} は別の入力か選別の条件で作られたものです。"
@@ -1115,7 +1123,7 @@ def main(argv: list[str] | None = None) -> int:
         dd = dedup_scan(inp, True, cfg.tmp_dir, cfg.memory_mib) if cfg.dedup else None
         first_bits = dd.first if dd is not None else None
         cr = count_blocks(inp, cfg, first_bits, want_digest=False)
-        print_analysis(inp, cr.stats, dd, "重複は調べていません (--no-dedup)")
+        print_analysis(inp, cr.stats, dd, "重複は調べていません (--no-dedup)", cfg.keep_result)
         check_positions(inp, cfg.check_sample, cfg.seed)
         take = allocate(cr.counts, cfg.max_positions, cfg.seed)
         selection = BlockSelection(inp, cfg, first_bits, cr.counts, take)
