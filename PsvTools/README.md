@@ -705,6 +705,40 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine sampling\YaneuraOu.e
 - `depth` を指定しない思考量 (`--analysis-nodes` など) の探索からは何も書き出しません (始めに警告が出ます)。
 - 追加パッチを当てていないやねうら王に `SearchTreeSampleMode` を指定すると、エラーで止まります。
 
+**`DepthLeaf` の候補の絞り込みと選び方** (12-13 に追加。追加パッチの新しい版が必要)
+
+| USI オプション | 既定 | 内容 |
+|---|---|---|
+| `SearchTreeSampleMaxStatic` | `0` | 静的評価値の絶対値がこの値を超える局面を選びません (`0` なら制限なし)。下の `psv_rescore.py --max-static` と同じ値にすると、あとで捨てる局面を選ばずに済みます |
+| `SearchTreeSampleQuiet` | `false` | 手番側に得をする駒取り (SEE が 0 より大きい駒を取る手) がある局面を選びません。駒の取り合いの途中の局面が減ります |
+| `SearchTreeSampleWeight` | `Uniform` | `Uniform`: 一様に選ぶ。`Balanced`: 勝率 p = sigmoid(静的評価値 / S) として p(1 − p) に比例して選ぶ (互角に近い局面ほど選ばれやすい) |
+| `SearchTreeSampleBalanceScale` | `600` | `Balanced` の S。静的評価値と同じ単位 (エンジンの FV_SCALE のままの値) なので、`--score-rescale` の前の S (S-target で測った値) を使います |
+
+```bat
+  --option SearchTreeSampleMode=DepthLeaf --option SearchTreeSampleRate=1 ^
+  --option SearchTreeSampleMaxStatic=3000 --option SearchTreeSampleQuiet=true ^
+  --option SearchTreeSampleWeight=Balanced --option SearchTreeSampleBalanceScale=499
+```
+
+Sirius の評価関数で自己対局 40 局 (対局 depth 5、解析 depth 8、別解あり。解析の探索 6,589 回)、上限 1 で比べた結果です。
+
+| 設定 | 解析の探索 1 回あたり | \|静的評価値\| の中央値 | ≤ 500 | > 2000 | > 3000 (あとで捨てる) |
+|---|---:|---:|---:|---:|---:|
+| 一様・絞り込みなし | 0.94 | 1,195 | 30% | 36.9% | 24.7% |
+| MaxStatic 3000 | 0.80 | 877 | 35% | 22.8% | 0% |
+| MaxStatic 3000 + Quiet | 0.51 | 567 | 46% | 14.7% | 0% |
+| MaxStatic 3000 + Quiet + Balanced (S = 499) | 0.51 | 431 | 55% | 8.7% | 0% |
+| Balanced (S = 499) だけ | 0.94 | 780 | 39% | 26.6% | 16.8% |
+
+- **`SearchTreeSampleMaxStatic` は入れて損がありません。** 一様のときに捨てずに使える局面は探索 1 回あたり 0.71 局面 (0.94 × 75%) ですが、
+  MaxStatic 3000 では 0.80 局面になります (1.13 倍)。
+- `SearchTreeSampleQuiet` を付けると、8 手先に落ち着いた局面が 1 つもない探索が多く、局面の数は 3 分の 2 ほどになります。
+  落ち着いた局面だけになる代わりに量が減るので、qsearch_psv で落ち着いた局面に直す学習 (tree_qs.psv) をするなら、付けなくてもかまいません。
+- `Balanced` は量を変えずに、互角に近い局面を増やします。集まる局面の分布が互角寄りに偏るので、強さへの効果は学習して比べてください。
+- どの設定でも、探索の結果 (指し手・評価値・ノード数) は変わらず、解析にかかる時間もほぼ同じでした。
+- 候補は、探索がその局面の静的評価値を求めたところで見ます。置換表で打ち切った局面は候補にならないので、
+  12-12 の版より候補が 1 割ほど少なくなりました。また、同じ局面に何度も来たときに選ばれやすくなっていた偏りを直しました。
+
 **2. 調べて、探索し直す** (`psv_rescore.py`)
 
 まず中身を調べます (重複・手数・静的評価の分布・王手の局面の割合などを表示します)。

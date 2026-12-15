@@ -63,6 +63,11 @@ usinewgame は何もしないので、その場合は置換表も探索の履歴
       DepthLeaf  go depth N の探索の最後の反復で N 手先に来た局面 (王手の局面を除く) から、1 回の探索につき
                  最大 SearchTreeSamplePerSearch 局面 (既定 1、0 なら全部) を無作為に選んで書き出す。
                  SearchTreeSampleRate はその探索で書き出すかどうかの確率 (1 なら毎回)。
+                 候補の絞り込みと選び方 (DepthLeaf だけ):
+                   SearchTreeSampleMaxStatic=V   静的評価値の絶対値が V を超える局面は選ばない (0 = 制限なし)
+                   SearchTreeSampleQuiet=true    手番側に得をする駒取り (SEE > 0) がある局面は選ばない
+                   SearchTreeSampleWeight=Balanced  勝率 p = sigmoid(静的評価値 / SearchTreeSampleBalanceScale)
+                                                 として p(1-p) に比例して選ぶ (互角に近い局面ほど選ばれやすい)
                  例: --analysis-depth 8 --option SearchTreeSampleMode=DepthLeaf --option SearchTreeSampleRate=1
                  なら、解析の探索 1 回につき 8 手先の局面を 1 つ書き出す
     --tree-sample-searches: どの探索で集めるか。analysis = 解析の探索 (本筋の解析・枝分かれ局面の解析・
@@ -552,6 +557,9 @@ SAMPLE_FILE_OPT = "SearchTreeSampleFile"
 SAMPLE_RATE_OPT = "SearchTreeSampleRate"
 SAMPLE_MODE_OPT = "SearchTreeSampleMode"  # パッチを当てたやねうら王だけ (Random / DepthLeaf)
 SAMPLE_PER_SEARCH_OPT = "SearchTreeSamplePerSearch"  # 同上
+# DepthLeaf の候補の絞り込みと選び方 (同上。(名前, 既定値))
+SAMPLE_LEAF_OPTS = (("SearchTreeSampleMaxStatic", "0"), ("SearchTreeSampleQuiet", "false"),
+                    ("SearchTreeSampleWeight", "Uniform"), ("SearchTreeSampleBalanceScale", "600"))
 SAMPLE_RECORD = 40
 
 
@@ -613,7 +621,7 @@ def start_sampling_engine(sp: "EngineSpec", wid: int, tag: str, cfg: argparse.Na
         raise EngineError(f"[{name}] {sp.path} には USI オプション {SAMPLE_FILE_OPT} がありません。"
                           "ENABLE_SEARCH_TREE_SAMPLING 付きでビルドしたやねうら王 (NNUE / SFNN 版) を使ってください")
     opts = dict(sp.options)
-    for k in (SAMPLE_MODE_OPT, SAMPLE_PER_SEARCH_OPT):
+    for k in (SAMPLE_MODE_OPT, SAMPLE_PER_SEARCH_OPT, *(name for name, _ in SAMPLE_LEAF_OPTS)):
         if k in opts and k not in e.usi_options:
             e.quit(force=True)
             raise EngineError(f"[{name}] {sp.path} には USI オプション {k} がありません。"
@@ -2780,9 +2788,19 @@ def report_sampling(cfg: argparse.Namespace) -> None:
                 if "depth" not in (ga or "").split():
                     log.warning("%sエンジンは %s=DepthLeaf ですが、%sの探索 (go %s) は depth の指定がないので、"
                                 "探索木の局面は書き出されません", ja, SAMPLE_MODE_OPT, what, ga or "-")
-        log.info("%s探索木の局面: %s=%s, %s=%s%s, 集める探索: %s", f"{ja}エンジンの" if ja else "", SAMPLE_MODE_OPT, mode, SAMPLE_RATE_OPT, rate,
-                 f", {SAMPLE_PER_SEARCH_OPT}={dict(sp.options).get(SAMPLE_PER_SEARCH_OPT, '1')}" if mode == "DepthLeaf" else "",
-                 "すべて" if all_searches else "解析だけ")
+        opts = dict(sp.options)
+        leaf_desc = ""
+        if mode == "DepthLeaf":
+            leaf_desc = f", {SAMPLE_PER_SEARCH_OPT}={opts.get(SAMPLE_PER_SEARCH_OPT, '1')}" + "".join(
+                f", {name}={opts.get(name, default)}" for name, default in SAMPLE_LEAF_OPTS)
+            if opts.get("SearchTreeSampleWeight", "Uniform") not in ("Uniform", "Balanced"):
+                raise SystemExit(f"SearchTreeSampleWeight は Uniform か Balanced を指定してください: "
+                                 f"{opts.get('SearchTreeSampleWeight')!r}")
+        elif any(name in opts for name, _ in SAMPLE_LEAF_OPTS):
+            log.warning("%sエンジンの %s は Random なので、%s は使われません", ja, SAMPLE_MODE_OPT,
+                        " / ".join(name for name, _ in SAMPLE_LEAF_OPTS if name in opts))
+        log.info("%s探索木の局面: %s=%s, %s=%s%s, 集める探索: %s", f"{ja}エンジンの" if ja else "", SAMPLE_MODE_OPT, mode,
+                 SAMPLE_RATE_OPT, rate, leaf_desc, "すべて" if all_searches else "解析だけ")
 
 
 def sample_files(bases: list[Path]) -> list[Path]:
