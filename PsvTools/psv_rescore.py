@@ -78,12 +78,15 @@ import hashlib
 import json
 import logging
 import math
+import multiprocessing
+import multiprocessing.util as mp_util
 import os
 import random
+import signal
 import sys
 import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
@@ -715,7 +718,7 @@ class ChunkResult:
 
 
 class Worker:
-    """1 つのエンジンと cshogi の盤面を持つ (1 つのスレッドだけが使う)。"""
+    """1 つのエンジンと cshogi の盤面を持つ (探索用の子プロセスに 1 つ)。"""
 
     def __init__(self, cfg: argparse.Namespace, wid: int, io_log: IO[str] | None) -> None:
         self.cfg = cfg
@@ -723,8 +726,8 @@ class Worker:
         self.io_log = io_log
         self.engine: ysp.UsiEngine | None = None
         self.board = cshogi.Board()
-        self.buf = np.empty(32, dtype=np.uint8)
         self.consecutive_errors = 0
+        self.send_error: ysp.EngineError | None = None  # begin で送れなかったとき (finish でやり直す)
 
     def start(self) -> ysp.UsiEngine:
         """エンジンを用意する (なければ起動して isready を済ませる)。"""
@@ -745,9 +748,14 @@ class Worker:
             self.engine.quit(force=True)
             self.engine = None
 
-    def search(self, sfen: str) -> ysp.GoResult:
+    def quit(self) -> None:
+        if self.engine is not None:
+            self.engine.quit()
+            self.engine = None
+
+    def search(self, sfen: str, first_attempt: int = 0) -> ysp.GoResult:
         """探索する。エンジンが落ちたら 1 回だけ起動し直してやり直す。"""
-        for attempt in (0, 1):
+        for attempt in range(first_attempt, 2):
             try:
                 res = self.start().go(f"position sfen {sfen}", self.cfg.go_args)
                 self.consecutive_errors = 0
@@ -763,6 +771,36 @@ class Worker:
                 log.warning("[w%d] %s (起動し直してやり直します)", self.wid, e)
         raise AssertionError
 
+    # 局面を送る (begin) のと結果を受け取る (finish) を分けたもの。begin の後、finish までの間に
+    # 前の局面の後始末をすると、その間もエンジンは探索を続けられる。失敗したときの扱いは search と同じ。
+    def begin(self, sfen: str) -> None:
+        try:
+            self.start().go_send(f"position sfen {sfen}", self.cfg.go_args)
+            self.send_error = None
+        except ysp.EngineError as e:
+            self.send_error = e
+
+    def finish(self, sfen: str) -> ysp.GoResult:
+        err = self.send_error
+        self.send_error = None
+        if err is None:
+            assert self.engine is not None
+            try:
+                res = self.engine.go_recv()
+                self.consecutive_errors = 0
+                return res
+            except ysp.EngineError as e:
+                err = e
+        # search の 1 回目 (attempt 0) に失敗したときと同じ
+        self.drop()
+        if isinstance(err, ysp.EngineTimeout):
+            raise err
+        self.consecutive_errors += 1
+        if self.consecutive_errors >= self.cfg.max_consecutive_errors:
+            raise err
+        log.warning("[w%d] %s (起動し直してやり直します)", self.wid, err)
+        return self.search(sfen, first_attempt=1)
+
     def fresh(self) -> None:
         """置換表と探索の履歴を消す (isready)。起動したばかりのエンジンは済んでいるので何もしない。"""
         if self.engine is not None:
@@ -772,24 +810,25 @@ class Worker:
                 log.warning("[w%d] %s (起動し直します)", self.wid, e)
                 self.drop()
 
-    def run_chunk(self, recs: np.ndarray, stop: threading.Event) -> ChunkResult | None:
+    def run_chunk(self, recs: np.ndarray, stop) -> ChunkResult | None:
+        """チャンクの局面を順に探索する。stop が立ったら途中でやめて None を返す
+        (途中で止めたチャンクは書かない。再開したときにやり直す)。"""
         cfg = self.cfg
         out = ChunkResult()
         if cfg.isready_each_chunk:
             self.fresh()
-        parts: list[bytes] = []
         b = self.board
 
         def skip(reason: str) -> None:
             out.skips[reason] = out.skips.get(reason, 0) + 1
 
-        for r in recs:
-            if stop.is_set():
-                return None  # 途中で止めたチャンクは書かない (再開したときにやり直す)
-            sfen_bytes = r["sfen"].tobytes()
-            self.buf[:] = np.frombuffer(sfen_bytes, dtype=np.uint8)
+        # 探索する局面の sfen を先に作っておく (探索の合間に作らなくてよいように)
+        todo: list[tuple[int, str]] = []
+        sf8 = np.ascontiguousarray(recs["sfen"]).view(np.uint8).reshape(-1, 32)
+        plies = recs["ply"].tolist()
+        for i in range(len(recs)):
             try:
-                b.set_psfen(self.buf)
+                b.set_psfen(sf8[i])
             except (RuntimeError, ValueError):
                 skip("bad_sfen")
                 continue
@@ -799,12 +838,20 @@ class Worker:
             if cfg.skip_in_check and b.is_check():
                 skip("in_check")
                 continue
-            ply = int(r["ply"])
             toks = b.sfen().split()
-            toks[-1] = str(max(1, ply))  # PackedSfen は手数を持たないので PSV の gamePly を使う
-            sfen = " ".join(toks)
+            toks[-1] = str(max(1, plies[i]))  # PackedSfen は手数を持たないので PSV の gamePly を使う
+            todo.append((i, " ".join(toks)))
+
+        parts: list[bytes] = []
+        sent = False  # todo[k] をもう送ってあるか
+        for k, (i, sfen) in enumerate(todo):
+            if not sent:
+                if stop.is_set():
+                    return None
+                self.begin(sfen)
+            sent = False
             try:
-                res = self.search(sfen)
+                res = self.finish(sfen)
             except ysp.EngineTimeout as e:
                 log.warning("[w%d] %s", self.wid, e)
                 skip("timeout")
@@ -815,40 +862,117 @@ class Worker:
                 log.warning("[w%d] %s (この局面は飛ばします)", self.wid, e)
                 skip("error")
                 continue
-            if res.bestmove in ("resign", "win"):
-                skip(res.bestmove)
-                continue
-            m = b.move_from_usi(res.bestmove)
-            if not m or not b.is_legal(m):
-                skip("illegal")
-                continue
-            if res.score is None:
-                skip("no_score")
-                continue
-            raw = res.score.to_value(cfg.score_unit)
-            value = ysp.score_value(res.score, cfg.score_unit, cfg.score_factor)  # --score-rescale で換算した値
-            if res.score.kind == "mate":
-                if cfg.skip_mate_scores:
-                    skip("mate")
-                    continue
-                out.mates += 1
-            else:
-                if cfg.max_abs_score is not None and abs(value) > cfg.max_abs_score:
-                    skip("max_abs")
-                    continue
-                out.pairs.append((int(r["score"]), raw))  # 静的評価との比較は換算前の値で
-            result = 0
-            if cfg.keep_result:
-                result = int(r["result"])  # 入力の勝敗のまま (kifu_to_psv.py で変換した対局など)
-            elif cfg.result_scale is not None:
-                # 局面と --seed だけで決まる乱数 (--workers の数や再開によらず同じ勝敗になる)
-                key = hashlib.blake2b(sfen_bytes + cfg.seed.to_bytes(8, "little", signed=True), digest_size=8)
-                result = ysp.sample_result(value, cfg.result_scale, random.Random(int.from_bytes(key.digest())))
-            m16 = cshogi.move16_to_psv(cshogi.move16(m))
-            parts.append(ysp.PSV_STRUCT.pack(sfen_bytes, value, m16, min(ply, 0xFFFF), result, 0))
-            out.written += 1
+            # 次の局面を先に送ってから、この局面の結果を書く
+            if k + 1 < len(todo) and not stop.is_set():
+                self.begin(todo[k + 1][1])
+                sent = True
+            self.record(recs[i], sf8[i], plies[i], res, out, parts, skip)
         out.data = b"".join(parts)
         return out
+
+    def record(self, r: np.void, sfen8: np.ndarray, ply: int, res: ysp.GoResult, out: ChunkResult, parts: list[bytes], skip) -> None:
+        """探索の結果を PSV の 1 局面にする (書かない局面は skip に理由を数える)。"""
+        cfg = self.cfg
+        if res.bestmove in ("resign", "win"):
+            skip(res.bestmove)
+            return
+        sfen_bytes = sfen8.tobytes()
+        b = self.board
+        b.set_psfen(sfen8)  # 盤面は次の局面の準備に使ったので、この局面に戻す
+        m = b.move_from_usi(res.bestmove)
+        if not m or not b.is_legal(m):
+            skip("illegal")
+            return
+        if res.score is None:
+            skip("no_score")
+            return
+        raw = res.score.to_value(cfg.score_unit)
+        value = ysp.score_value(res.score, cfg.score_unit, cfg.score_factor)  # --score-rescale で換算した値
+        if res.score.kind == "mate":
+            if cfg.skip_mate_scores:
+                skip("mate")
+                return
+            out.mates += 1
+        else:
+            if cfg.max_abs_score is not None and abs(value) > cfg.max_abs_score:
+                skip("max_abs")
+                return
+            out.pairs.append((int(r["score"]), raw))  # 静的評価との比較は換算前の値で
+        result = 0
+        if cfg.keep_result:
+            result = int(r["result"])  # 入力の勝敗のまま (kifu_to_psv.py で変換した対局など)
+        elif cfg.result_scale is not None:
+            # 局面と --seed だけで決まる乱数 (--workers の数や再開によらず同じ勝敗になる)
+            key = hashlib.blake2b(sfen_bytes + cfg.seed.to_bytes(8, "little", signed=True), digest_size=8)
+            result = ysp.sample_result(value, cfg.result_scale, random.Random(int.from_bytes(key.digest())))
+        m16 = cshogi.move16_to_psv(cshogi.move16(m))
+        parts.append(ysp.PSV_STRUCT.pack(sfen_bytes, value, m16, min(ply, 0xFFFF), result, 0))
+        out.written += 1
+
+
+# 探索の子プロセス (エンジン 1 つにつき 1 つ。Python の GIL を取り合わないように別プロセスにする)
+_PROC_WORKER: Worker | None = None
+_PROC_STOP = None
+
+
+def engine_log_path(path: Path, wid: int) -> Path:
+    """--engine-log のファイル名に子プロセスの番号を付ける (engine.log → engine.w0.log)。"""
+    return path.with_name(f"{path.stem}.w{wid}{path.suffix}")
+
+
+def _proc_init(cfg: argparse.Namespace, stop, counter, level: int) -> None:
+    global _PROC_WORKER, _PROC_STOP
+    # Ctrl+C は親プロセスだけが受けて stop を立てる (子はチャンクの区切りで止まる)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    with counter.get_lock():
+        wid = counter.value
+        counter.value += 1
+    io_log = None
+    if cfg.engine_log:
+        io_log = open(engine_log_path(cfg.engine_log, wid), "w", encoding="utf-8")
+    _PROC_WORKER = Worker(cfg, wid, io_log)
+    _PROC_STOP = stop
+    # 子プロセスが終わるときにエンジンも終了させる (atexit は子プロセスでは呼ばれない)
+    mp_util.Finalize(_PROC_WORKER, _proc_exit, args=(_PROC_WORKER, io_log), exitpriority=10)
+    # 親プロセスがタスクマネージャーなどで強制終了されたら、子プロセスも終わる (残り続けないように)
+    threading.Thread(target=_watch_parent, args=(_PROC_WORKER,), name="parent-watch", daemon=True).start()
+
+
+def _watch_parent(w: Worker) -> None:
+    parent = multiprocessing.parent_process()
+    if parent is None:
+        return
+    parent.join()
+    e = w.engine
+    if e is not None:
+        try:
+            e.proc.kill()
+        except OSError:
+            pass
+    os._exit(1)
+
+
+def _proc_exit(w: Worker, io_log: IO[str] | None) -> None:
+    try:
+        w.quit()
+    finally:
+        if io_log:
+            io_log.close()
+
+
+def _proc_run(recs: np.ndarray) -> ChunkResult | None:
+    assert _PROC_WORKER is not None
+    return _PROC_WORKER.run_chunk(recs, _PROC_STOP)
+
+
+def kill_pool(pool: ProcessPoolExecutor) -> None:
+    """2 回目の Ctrl+C: 子プロセスを止める (エンジンは標準入力が閉じて終了する)。"""
+    for p in list(getattr(pool, "_processes", {}).values()):
+        try:
+            p.terminate()
+        except (OSError, AttributeError):
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -929,7 +1053,7 @@ def build_parser() -> argparse.ArgumentParser:
     eng.add_argument("--option", action="append", default=[], metavar="NAME=VALUE",
                      help="USI オプション (何回でも)。例 --option EvalDir=eval --option USI_Hash=256")
     eng.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2),
-                     help="エンジンの数 (それぞれ Threads=1 で探索する)")
+                     help="エンジンの数 (それぞれ Threads=1 で探索する。エンジン 1 つにつき Python の子プロセスを 1 つ使う)")
     g = eng.add_mutually_exclusive_group()
     g.add_argument("--nodes", type=int, metavar="N", help="1 局面あたりの探索ノード数 (go nodes N)")
     g.add_argument("--depth", type=int, metavar="D", help="1 局面あたりの探索深さ (go depth D)")
@@ -944,7 +1068,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="評価値は bound の付かない最後の info を優先する (yo_selfplay_psv.py と同じ)")
     eng.add_argument("--priority", choices=["normal", "below-normal", "idle"], default="normal",
                      help="CPU の優先度 (below-normal にすると、実行中に PC で他の作業をしても重くなりにくい)")
-    eng.add_argument("--engine-log", type=Path, default=None, help="USI 通信ログ (デバッグ用)")
+    eng.add_argument("--engine-log", type=Path, default=None, help="USI 通信ログ (デバッグ用)。エンジンごとに別のファイルになる (engine.log → engine.w0.log, engine.w1.log, …)")
     s = p.add_argument_group("選別")
     s.add_argument("--dedup", action=argparse.BooleanOptionalAction, default=True,
                    help="同じ局面は 1 回だけ探索する (最初に出てきたレコードを残す)")
@@ -1043,7 +1167,7 @@ def main(argv: list[str] | None = None) -> int:
         prog_path.unlink(missing_ok=True)
         bits_path.unlink(missing_ok=True)
     old = json.loads(prog_path.read_text(encoding="utf-8")) if prog_path.exists() else None
-    if old is None and cfg.output.exists() and cfg.output.stat().st_size:
+    if old is None and cfg.output.exists() and cfg.output.stat().st_size and not cfg.restart:
         raise SystemExit(f"{cfg.output} がすでにあります。上書きするなら --force を付けてください")
     sel_cfg = {"dedup": cfg.dedup, "min_ply": cfg.min_ply, "max_ply": cfg.max_ply,
                "max_static": cfg.max_static, "sample_rate": cfg.sample_rate,
@@ -1148,21 +1272,10 @@ def main(argv: list[str] | None = None) -> int:
     save_progress(prog_path, state)
 
     # ---- 探索 ----
-    io_log = open(cfg.engine_log, "w", encoding="utf-8") if cfg.engine_log else None
-    stop = threading.Event()
-    local = threading.local()
-    workers: list[Worker] = []
-    workers_lock = threading.Lock()
-
-    def task(ci: int, gidx: np.ndarray) -> ChunkResult | None:
-        w = getattr(local, "w", None)
-        if w is None:
-            with workers_lock:
-                w = Worker(cfg, len(workers), io_log)
-                workers.append(w)
-            local.w = w
-        return w.run_chunk(inp.records(gidx), stop)
-
+    ctx = multiprocessing.get_context("spawn")
+    stop = ctx.Event()
+    pool = ProcessPoolExecutor(max_workers=cfg.workers, mp_context=ctx, initializer=_proc_init,
+                               initargs=(cfg, stop, ctx.Value("i", 0), logging.getLogger().level))
     t0 = time.monotonic()
     start_chunk = state["done_chunks"]
     next_submit = start_chunk
@@ -1171,13 +1284,12 @@ def main(argv: list[str] | None = None) -> int:
     last_report = last_save = t0
     interrupted = False
     error: BaseException | None = None
-    pool = ThreadPoolExecutor(max_workers=cfg.workers, thread_name_prefix="rescore")
     print(f"探索: {n_sel - start_chunk * CHUNK:,} 局面 / エンジン {cfg.workers} 個 / go {cfg.go_args}")
     try:
         while state["done_chunks"] < n_chunks:
             while not stop.is_set() and next_submit < n_chunks and len(pending) + len(done) < cfg.workers * 4:
                 gidx = selection.get(next_submit * CHUNK, min(n_sel, (next_submit + 1) * CHUNK))
-                pending[next_submit] = pool.submit(task, next_submit, gidx)
+                pending[next_submit] = pool.submit(_proc_run, inp.records(gidx))
                 next_submit += 1
             if not pending:
                 break
@@ -1220,17 +1332,13 @@ def main(argv: list[str] | None = None) -> int:
         try:
             pool.shutdown(wait=True)
         except KeyboardInterrupt:
-            pass
-        for w in workers:
-            if w.engine is not None:
-                w.engine.quit()
+            kill_pool(pool)
+            pool.shutdown(wait=False, cancel_futures=True)
         out_f.flush()
         os.fsync(out_f.fileno())
         state["output_bytes"] = out_f.tell()
         out_f.close()
         save_progress(prog_path, state)
-        if io_log:
-            io_log.close()
 
     searched = min(state["done_chunks"] * CHUNK, n_sel)
     print_stats(state["stats"], searched, cfg.score_unit)
