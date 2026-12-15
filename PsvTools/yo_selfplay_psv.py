@@ -448,13 +448,23 @@ class UsiEngine:
         extra_wait: --go-timeout に上乗せして待つ秒数 (持ち時間制で、その手に使ってよい時間を渡す)。
         tree_sample: 解析の探索 (--tree-sample-searches analysis のとき、探索木の局面を集める探索)。
         """
+        self.go_send(position, go_args, extra_wait, tree_sample)
+        return self.go_recv()
+
+    def go_send(self, position: str, go_args: str, extra_wait: float = 0.0, tree_sample: bool = False) -> None:
+        """go を送るだけ (結果は go_recv で受け取る)。送ってから受け取るまでの間に、呼ぶ側は
+        前の局面の後始末などをしてよい (エンジンの探索と Python の処理が重なる)。"""
         self.set_tree_sample(tree_sample)
         self.send(f"{position}\ngo {go_args}")  # 局面と go を 1 回の書き込みで送る
-        t_go = time.monotonic()
-        last_exact: Score | None = None
-        last_any: Score | None = None
         wait = None if self.timeout is None else self.timeout + extra_wait
-        self.deadline = None if wait is None else t_go + wait
+        self._go = (time.monotonic(), position, go_args, wait)
+        self.deadline = None if wait is None else self._go[0] + wait
+
+    def go_recv(self) -> GoResult:
+        """go_send で送った探索の bestmove を待って返す。"""
+        t_go, position, go_args, wait = self._go
+        # 評価値は bestmove が来てから、最後の info 行から順に読む (途中の行は読まない)
+        infos: list[str] = []
         try:
             while True:
                 try:
@@ -465,19 +475,28 @@ class UsiEngine:
                         f"[{self.name}] go {go_args} が {wait:g} 秒で終わりませんでした。局面: {position}"
                     ) from None
                 if line.startswith("info"):
-                    sc = parse_info_score(line)
-                    if sc is not None:
-                        last_any = sc
-                        if sc.bound is None:
-                            last_exact = sc
+                    if "score" in line:
+                        infos.append(line)
                 elif line.startswith("bestmove"):
                     toks = line.split()
                     if len(toks) < 2:
                         raise EngineError(f"[{self.name}] 不正な bestmove: {line!r}")
-                    score = (last_exact or last_any) if self.prefer_exact else last_any
-                    return GoResult(toks[1], score, max(0.0, self.last_time - t_go))
+                    return GoResult(toks[1], self._last_score(infos), max(0.0, self.last_time - t_go))
         finally:
             self.deadline = None
+
+    def _last_score(self, infos: list[str]) -> Score | None:
+        """info 行のうち最後の評価値 (prefer_exact なら bound なしの最後のもの、なければ最後のもの)。"""
+        last_any: Score | None = None
+        for line in reversed(infos):
+            sc = parse_info_score(line)
+            if sc is None:
+                continue
+            if not self.prefer_exact or sc.bound is None:
+                return sc
+            if last_any is None:
+                last_any = sc
+        return last_any
 
     def go_multipv(self, position: str, go_args: str, n: int) -> list[tuple[str, Score]]:
         """MultiPV n で探索し、最後に出た候補手と評価値 (手番側視点) を順位の順に返す。
