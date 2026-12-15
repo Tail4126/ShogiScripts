@@ -41,6 +41,11 @@
 
 元のファイルは読むだけで書き換えない。問題がなければ終了コード 0、問題があれば 1 (--fix で修復を書き出したときも 1)。
 
+大きな入力 (数十億局面): 局数・1 局の局面数・勝敗は、対局ごとの配列を作らずに数える。対局ごとの配列は
+--kifu / --fix のときだけ作る (1 局 5 バイト)。棋譜 (JSONL) の各局の値も配列で持つ (1 局 20 バイトほど。以前は
+Python のリストで 1 局 100 バイトを超えていた)。壊れたレコードの番号は --fix のときだけ覚える (5,000 万個まで)。
+--sample の抜き出しも、抜き出す数に比例するメモリしか使わない。
+
 速さ: 局面の検査は、調べる局面が多いとき (--sample 0 など) は CPU の数だけのプロセスで並列に行う (--jobs)。
 1 局面あたりの検査も、合法手の判定を cshogi の合法手の集合を作らずに行うので約 2.5 倍速い (結果は同じ)。
 PackedSfen の玉の升が壊れている (81 以上) と cshogi がプロセスごと落ちていたので、先に調べて「読めない」と報告する。
@@ -52,6 +57,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from array import array
 import os
 import re
 import sys
@@ -68,15 +74,29 @@ CHUNK = 1 << 22  # 1 回に調べるレコード数 (約 160 MiB)
 MAX_SHOW = 10  # 問題の例を何件まで表示するか
 
 
+MAX_BAD_RECORDS = 50_000_000  # 壊れたレコードの番号を覚えておく上限 (これを超えたら --fix はしない)
+
+
 class Problems:
-    def __init__(self) -> None:
+    def __init__(self, keep_records: bool = True) -> None:
         self.counts: dict[str, int] = {}
         self.examples: dict[str, list[str]] = {}
         self.bad_records: list[np.ndarray] = []  # 壊れたレコードの番号 (--fix でその局を取り除く)
+        self.keep_records = keep_records  # 番号を覚えておくか (--fix のときだけ使う)
+        self.n_bad_records = 0
+        self.too_many = False  # 覚えておく上限を超えた
+        self.any_bad = False  # 壊れたレコードが 1 つでもあったか
 
     def add_records(self, idx: np.ndarray) -> None:
         if len(idx):
-            self.bad_records.append(np.asarray(idx, dtype=np.int64))
+            self.any_bad = True
+        if len(idx) and self.keep_records and not self.too_many:
+            self.n_bad_records += len(idx)
+            if self.n_bad_records > MAX_BAD_RECORDS:
+                self.too_many = True
+                self.bad_records = []
+            else:
+                self.bad_records.append(np.asarray(idx, dtype=np.int64))
 
     def add(self, kind: str, n: int, examples: list[str]) -> None:
         if n <= 0:
@@ -93,10 +113,36 @@ def fmt_n(n: float) -> str:
     return f"{n:,.0f}"
 
 
-def scan(path: Path, total: int, probs: Problems, games: bool = True) -> dict:
-    """全レコードを numpy で調べ、対局ごとの局面数などを返す。games=False なら勝敗の向きの検査をしない。"""
+def scan(path: Path, total: int, probs: Problems, games: bool = True, keep_games: bool = True) -> dict:
+    """全レコードを numpy で調べ、対局ごとの局面数などを返す。games=False なら勝敗の向きの検査をしない。
+
+    対局ごとの局面数と勝敗の配列 (game_len / game_res) は keep_games のときだけ作る (--kifu / --fix で使う)。
+    作らないときも、局数・1 局の局面数の平均 / 最小 / 最大・勝敗の数は数える (メモリは入力の大きさによらない)。
+    対局の切れ目が多すぎる (シャッフル後のファイルなど。1 局 4 局面未満) ときは、配列を作るのをやめる。"""
     mm = np.memmap(path, dtype=np.uint8, mode="r", shape=(total, RECORD))
     game_len: list[np.ndarray] = []
+    gstat = {"n": 0, "sum": 0, "min": 1 << 62, "max": 0, "res": np.zeros(3, dtype=np.int64)}
+    too_many_games = False
+
+    def add_games(lens_: np.ndarray, res_: np.ndarray | None) -> None:
+        nonlocal too_many_games
+        if len(lens_):
+            gstat["n"] += len(lens_)
+            gstat["sum"] += int(lens_.sum())
+            gstat["min"] = min(gstat["min"], int(lens_.min()))
+            gstat["max"] = max(gstat["max"], int(lens_.max()))
+        if res_ is not None and len(res_):
+            gstat["res"] += [int(np.count_nonzero(res_ == v)) for v in (-1, 0, 1)]
+        if keep_games and not too_many_games:
+            if gstat["n"] > (1 << 20) and gstat["n"] * 4 > gstat["sum"]:
+                too_many_games = True  # シャッフル後のファイルなど (配列が入力と同じくらい大きくなるので作らない)
+                game_len.clear()
+                game_results.clear()
+                return
+            if len(lens_):
+                game_len.append(lens_.astype(np.int32))
+            if res_ is not None and len(res_):
+                game_results.append(res_.astype(np.int8))
     n_mate = n_limit = n_draw_rec = 0
     score_abs_sum = 0.0
     hist_edges = np.array([0, 100, 300, 600, 1000, 1500, 2000, 3000, VALUE_MATE_IN_MAX_PLY])
@@ -163,11 +209,11 @@ def scan(path: Path, total: int, probs: Problems, games: bool = True) -> dict:
             run += n
         else:
             carried = run + int(starts[0])  # 続いていた対局は、このチャンクの最初の切れ目まで
+            done_lens = np.diff(starts).astype(np.int64)  # このチャンクの中で終わった対局
             if carried:
-                game_len.append(np.array([carried], dtype=np.int64))
-            game_len.append(np.diff(starts).astype(np.int64))  # このチャンクの中で終わった対局
+                done_lens = np.concatenate(([carried], done_lens))
             run = n - int(starts[-1])  # 最後の切れ目から始まった対局は次のチャンクへ続く
-            game_results.append(bv[starts])
+            add_games(done_lens, bv[starts])
         prev_ply = int(ply[-1])
         prev_bv = int(bv[-1])
         done = start + n
@@ -177,11 +223,13 @@ def scan(path: Path, total: int, probs: Problems, games: bool = True) -> dict:
     if last_print > t0:
         print(file=sys.stderr)
     if run:
-        game_len.append(np.array([run], dtype=np.int64))
-    lens = np.concatenate(game_len) if game_len else np.zeros(0, dtype=np.int64)
-    gres = np.concatenate(game_results) if game_results else np.zeros(0, dtype=np.int32)
+        add_games(np.array([run], dtype=np.int64), None)
+    lens = np.concatenate(game_len) if game_len else np.zeros(0, dtype=np.int32)
+    gres = np.concatenate(game_results) if game_results else np.zeros(0, dtype=np.int8)
     return {
-        "game_len": lens, "game_res": gres, "n_mate": n_mate, "n_limit": n_limit, "n_draw_rec": n_draw_rec,
+        "game_len": lens if keep_games and not too_many_games else None,
+        "game_res": gres if keep_games and not too_many_games else None,
+        "games": gstat, "too_many_games": too_many_games, "n_mate": n_mate, "n_limit": n_limit, "n_draw_rec": n_draw_rec,
         "score_abs_mean": score_abs_sum / max(1, total - n_mate - n_limit), "hist": hist, "hist_edges": hist_edges,
         "ply_min": ply_min, "ply_max": ply_max,
     }
@@ -303,6 +351,20 @@ def check_block(path: str, total: int, start: int, stop: int, idx: np.ndarray | 
     return cnt, ex, np.array(bad, dtype=np.int64)
 
 
+def sample_indices(total: int, k: int, rng: np.random.Generator) -> np.ndarray:
+    """0 〜 total - 1 から k 個を重複なしで選ぶ (昇順)。メモリは k に比例する分だけ。
+
+    レコードが少ないか k が total の 1/50 以下なら、以前の版と同じ選び方 (同じ seed なら同じ局面) になる。"""
+    if k >= total:
+        return np.arange(total, dtype=np.int64)
+    if total <= (1 << 26) or k <= total // 50:
+        return np.sort(rng.choice(total, size=k, replace=False))
+    got = np.empty(0, dtype=np.int64)
+    while len(got) < k:
+        got = np.union1d(got, rng.integers(0, total, size=int((k - len(got)) * 1.1) + 16))
+    return np.sort(rng.choice(got, size=k, replace=False))
+
+
 def check_positions(path: Path, total: int, sample: int, probs: Problems, seed: int, jobs: int = 0,
                     chain: bool = True) -> int:
     """抜き出した局面を cshogi で調べる。調べた局面数を返す (cshogi がなければ -1)。
@@ -318,7 +380,7 @@ def check_positions(path: Path, total: int, sample: int, probs: Problems, seed: 
         n = total
         tasks = [(a, min(total, a + CHECK_BLOCK), None) for a in range(0, total, CHECK_BLOCK)]
     else:
-        sel = np.sort(np.random.default_rng(seed).choice(total, size=sample, replace=False))
+        sel = sample_indices(total, sample, np.random.default_rng(seed))
         n = len(sel)
         tasks = [(0, 0, sel[a:a + CHECK_BLOCK]) for a in range(0, n, CHECK_BLOCK)]
     n_jobs = jobs if jobs > 0 else (cpu_count() or 1)
@@ -474,13 +536,14 @@ def check_kifu(path: Path, game_len: np.ndarray, probs: Problems) -> dict:
     JSONL は 1 局 20KB ほどあり、100 万局を超えると数十 GB になるので、1 行ずつ読む。
     """
     n_lines = 0
-    written: list[int] = []
+    # 1 局ごとの値は array (1 局 8 + 8 + 4 バイト) で持つ (Python の list だと 1 局 100 バイトを超え、数千万局で足りなくなる)
+    written = array("i")
     reasons: dict[str, int] = {}
-    games: list[int] = []
+    games = array("q")
     bad_lines: list[str] = []
     n_bad = 0
     bad_rows: list[int] = []  # 読めない行 (空行を除いた行番号、0 から)
-    row_of: list[int] = []  # written[k] の行番号
+    row_of = array("q")  # written[k] の行番号
     row = -1
     complete_bytes = 0
     notes: list[str] = []
@@ -518,8 +581,10 @@ def check_kifu(path: Path, game_len: np.ndarray, probs: Problems) -> dict:
     if size > (1 << 30):
         print(f"\r  棋譜の読み込み 100.0% ({time.monotonic() - t0:.0f}s)", file=sys.stderr, flush=True)
     probs.add("JSONL に読めない行がある", n_bad, bad_lines)
-    wa = np.array(written, dtype=np.int64)
-    rows = np.array(row_of, dtype=np.int64)
+    wa = np.frombuffer(written, dtype=np.int32).astype(np.int64) if len(written) else np.zeros(0, dtype=np.int64)
+    rows = np.frombuffer(row_of, dtype=np.int64).copy() if len(row_of) else np.zeros(0, dtype=np.int64)
+    del written, row_of
+    ga = np.frombuffer(games, dtype=np.int64) if len(games) else np.zeros(0, dtype=np.int64)
     # 1 局も書き出さなかった対局 (全局面の評価値が取れなかったなど) は PSV に現れないので除いて比べる
     nz = wa > 0
     js_len, js_row = wa[nz], rows[nz]
@@ -556,9 +621,9 @@ def check_kifu(path: Path, game_len: np.ndarray, probs: Problems) -> dict:
         if len(extra_js):
             probs.add("PSV にない局が JSONL にある", len(extra_js),
                       [f"JSONL の {int(js_row[x]) + 1:,} 行目 ({int(js_len[x])} 局面)" for x in extra_js[:MAX_SHOW]])
-    dup = len(games) - len(set(games))
+    dup = len(ga) - len(np.unique(ga))
     return {"lines": n_lines, "written": int(wa.sum()), "reasons": reasons, "dup_games": dup,
-            "last_game": max(games) if games else None, "notes": notes, "head": head,
+            "last_game": int(ga.max()) if len(ga) else None, "notes": notes, "head": head,
             "matched": len(mp), "map_psv": mp, "map_row": js_row[mj] if len(mj) else mj,
             "extra_psv": extra_psv, "extra_rows": js_row[extra_js] if len(extra_js) else extra_js,
             "bad_rows": np.array(bad_rows, dtype=np.int64), "complete_bytes": complete_bytes}
@@ -568,7 +633,7 @@ def write_fixed(psv: Path, total: int, game_len: np.ndarray, drop_games: np.ndar
                 kifu: Path | None, drop_rows: np.ndarray, complete_bytes: int, out_kifu: Path | None) -> tuple[int, int]:
     """drop_games の局を除いた PSV と、drop_rows の行を除いた JSONL を書く。書いた (局数, 局面数) を返す。"""
     starts = np.zeros(len(game_len) + 1, dtype=np.int64)
-    np.cumsum(game_len, out=starts[1:])
+    np.cumsum(game_len, out=starts[1:], dtype=np.int64)
     keep = np.ones(len(game_len), dtype=bool)
     keep[drop_games] = False
     mm = np.memmap(psv, dtype=np.uint8, mode="r", shape=(total, RECORD))
@@ -651,7 +716,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"見つかりません: {path}")
     size = path.stat().st_size
     total = size // RECORD
-    probs = Problems()
+    probs = Problems(keep_records=args.fix)
     print(f"ファイル: {path}  ({size:,} バイト)")
     if size % RECORD:
         print(f"  注意: 末尾の {size % RECORD} バイトは書きかけのレコードです (生成中なら正常。止めたファイルなら、"
@@ -661,23 +726,27 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     t0 = time.monotonic()
-    st = scan(path, total, probs, games=not args.positions_only)
+    need_games = not args.positions_only and (args.kifu is not None or args.fix)
+    st = scan(path, total, probs, games=not args.positions_only, keep_games=need_games)
     lens = st["game_len"]
-    n_games = 0 if args.positions_only else len(lens)
-    gres = st["game_res"]
+    gs = st["games"]
+    n_games = 0 if args.positions_only else gs["n"]
+    if need_games and lens is None:
+        raise SystemExit("対局の切れ目が多すぎます (1 局の平均が 4 局面未満)。シャッフル後のファイルではありませんか。"
+                         "--kifu / --fix はシャッフル前のファイルに使ってください (局面だけ調べるなら --positions-only)")
     print(f"\n局面数   {fmt_n(total)}")
     if args.positions_only:
         print("(--positions-only: 対局の検査はしません)")
     else:
         print(f"局数     {fmt_n(n_games)} (gamePly が前の局面より小さくなった所で区切って数えた)")
     if n_games:
-        print(f"1 局の局面数  平均 {lens.mean():.1f} / 最小 {lens.min()} / 最大 {lens.max()}")
-        bw, ww, dr = int((gres == 1).sum()), int((gres == -1).sum()), int((gres == 0).sum())
+        print(f"1 局の局面数  平均 {gs['sum'] / n_games:.1f} / 最小 {gs['min']} / 最大 {gs['max']}")
+        ww, dr, bw = (int(x) for x in gs["res"])
         print(f"勝敗 (局数)   先手勝ち {fmt_n(bw)} ({100 * bw / n_games:.1f}%) / 後手勝ち {fmt_n(ww)} "
               f"({100 * ww / n_games:.1f}%) / 引き分け {fmt_n(dr)} ({100 * dr / n_games:.1f}%)")
     if args.target_games is not None and n_games:
         left = max(0, args.target_games - n_games)
-        print(f"目標 {fmt_n(args.target_games)} 局まで あと {fmt_n(left)} 局 (約 {fmt_n(left * lens.mean())} 局面)"
+        print(f"目標 {fmt_n(args.target_games)} 局まで あと {fmt_n(left)} 局 (約 {fmt_n(left * gs['sum'] / n_games)} 局面)"
               f" → 再開するときは --games {left}")
     print(f"gamePly       {st['ply_min']} 〜 {st['ply_max']}")
     print(f"評価値        詰みスコア {100 * st['n_mate'] / total:.2f}% / 確定しない詰みなどの上限値 "
@@ -737,7 +806,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  - {kind}: {fmt_n(n)} 件")
         for ex in probs.examples.get(kind, []):
             print(f"      {ex}")
-    if not args.fix and (probs.bad_records or (k is not None and (len(k["extra_psv"]) or len(k["extra_rows"])))):
+    if not args.fix and (probs.any_bad or (k is not None and (len(k["extra_psv"]) or len(k["extra_rows"])))):
         print("  → --fix を付けると、問題のある局を取り除いたファイルを書き出せます")
     return 1
 
@@ -746,7 +815,12 @@ def run_fix(args: argparse.Namespace, path: Path, size: int, total: int, lens: n
             k: dict | None, fix_psv: Path, fix_kifu: Path | None) -> bool:
     """--fix: 取り除く局と行を決めて書き出す。書き出したら True。"""
     starts = np.zeros(len(lens) + 1, dtype=np.int64)
-    np.cumsum(lens, out=starts[1:])
+    np.cumsum(lens, out=starts[1:], dtype=np.int64)
+    if probs.too_many:
+        print("\n修復 (--fix):")
+        print(f"  壊れたレコードが {MAX_BAD_RECORDS:,} を超えたので修復しません。シャッフル後のファイルや、"
+              "yo_selfplay_psv.py 以外が書いたファイルではありませんか")
+        return False
     bad_rec = np.unique(np.concatenate(probs.bad_records)) if probs.bad_records else np.zeros(0, dtype=np.int64)
     bad_games = np.unique(np.searchsorted(starts, bad_rec, side="right") - 1) if len(bad_rec) else bad_rec
     print("\n修復 (--fix):")

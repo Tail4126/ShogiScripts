@@ -11,6 +11,8 @@ SearchTreeSampleRate の確率で SearchTreeSampleFile に書き出す。その�
 このスクリプトは、それを教師に使える形にする。
 
   1. 解析   : レコード数・重複・手数と静的評価の分布・王手の局面の割合などを表示する (--analyze-only ならここまで)
+              重複は局面のハッシュで調べ、--memory-mib に収まらなければ --tmp-dir の一時ファイルに分けて調べる
+              (数億レコードでも、メモリはレコード数 × 10〜20 バイトほど)
   2. 選別   : 重複を除き (最初に出てきたレコードを残す)、--min-ply / --max-static などで絞り、
               --max-positions / --sample-rate で減らす (選び方は --seed で決まる)
   3. 探索   : 選んだ局面を やねうら王で 1 局面ずつ探索し (--nodes / --depth / --movetime)、
@@ -24,6 +26,19 @@ SearchTreeSampleRate の確率で SearchTreeSampleFile に書き出す。その�
 途中で止めても (Ctrl+C)、もう一度同じコマンドを実行すれば続きから再開する
 (出力ファイルの横に <出力>.progress.json を置く。最後まで終わったら消す)。
 最初からやり直すときは --restart (--force でも同じ。出力ファイルがすでにあるときの上書きも、これを付ける)。
+
+大きな入力 (数十億レコード)
+  - 選ぶ局面は、入力を 100 万レコードずつのまとまりに分けて、まとまりごとに決める (選んだ局面の一覧を
+    メモリに持たない)。使うメモリはレコード数によらず数百 MB (重複を除くときは、ほかに 1 レコード 1 bit)。
+  - 最初の起動で入力を 1 回読んで、まとまりごとの使える局面の数を数え、<出力>.progress.json に保存する。
+    再開するときは入力を読み直さずに、すぐ続きから探索する。
+  - 重複を除くとき (既定) は、重複の確認の結果 (どのレコードを残すか、1 レコード 1 bit) を
+    <出力>.dedup.bits に保存して、再開のときに使う (80 億レコードで 1 GB。終わったら消す)。
+  - --no-dedup なら、重複の確認 (一時ファイルとハッシュの並べ替え) をまったくしない。
+    psv_shuffle.py --dedup で重複を除いたファイルを入力にするときは、--no-dedup にする。
+  - 前の版で始めた探索も、同じコマンドで続きから再開できる (--sample-rate / --max-positions を使っていなければ
+    今の版の選び方と同じなので切り替える。使っていれば前の版の選び方で続ける)。
+    今の版の --sample-rate / --max-positions の選び方は、前の版とは違う局面になる (同じ seed でも)。
 
 注意
   - 探索木の局面には本当の勝敗がない。--result-scale S を付けると、yo_selfplay_psv.py の枝分かれ局面
@@ -91,7 +106,7 @@ PSV_DTYPE = np.dtype([("sfen", "V32"), ("score", "<i2"), ("move", "<u2"), ("ply"
 assert PSV_DTYPE.itemsize == RECORD
 
 CHUNK = 64  # 1 回にエンジン 1 つへ渡す局面数 (隣り合う局面を同じエンジンで探索すると置換表が役に立つ)
-PROGRESS_VERSION = 1
+PROGRESS_VERSION = 2  # 1: 前の版 (選んだ局面の一覧の digest で照合)
 SKIP_REASONS = {
     "terminal": "指し手がない (詰み)",
     "in_check": "王手されている (--skip-in-check)",
@@ -132,9 +147,19 @@ class Inputs:
             out[m] = self.maps[f][gidx[m] - self.offsets[f]]
         return out
 
-    def column(self, name: str) -> np.ndarray:
-        """全レコードの 1 つの欄 (ファイルの順につなげたもの)。"""
-        return np.concatenate([m[name] for m in self.maps]) if self.maps else np.empty(0, PSV_DTYPE[name])
+    def read(self, lo: int, hi: int) -> np.ndarray:
+        """通し番号 lo 〜 hi - 1 のレコードを (ファイルをまたいでも) 続けて読む (コピー)。"""
+        out = np.empty(hi - lo, dtype=PSV_DTYPE)
+        f = int(np.searchsorted(self.offsets, lo, side="right")) - 1
+        pos = lo
+        while pos < hi:
+            a = pos - int(self.offsets[f])
+            b = min(hi, int(self.offsets[f + 1])) - int(self.offsets[f])
+            if b > a:
+                out[pos - lo:pos - lo + b - a] = self.maps[f][a:b]
+                pos += b - a
+            f += 1
+        return out
 
     def signature(self) -> list:
         return [[str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns] for p in self.paths]
@@ -169,21 +194,162 @@ def open_inputs(paths: list[Path]) -> Inputs:
     return Inputs(paths, maps, offsets, tails)
 
 
-def king_ok(sfen: np.ndarray) -> np.ndarray:
+def king_ok(recs: np.ndarray) -> np.ndarray:
     """PackedSfen の玉の升 (先頭から 2〜8 bit 目と 9〜15 bit 目) が 81 未満か。
 
     81 以上だと cshogi がプロセスごと落ちる (psv_check.py と同じ確認)。"""
-    b = sfen.view(np.uint8).reshape(-1, 32)
-    return ((b[:, 0] >> 1) < 81) & ((b[:, 1] & 0x7F) < 81)
+    raw = recs.view(np.uint8).reshape(len(recs), RECORD)
+    return ((raw[:, 0] >> 1) < 81) & ((raw[:, 1] & 0x7F) < 81)
 
 
-def unique_first(sfen: np.ndarray) -> np.ndarray:
-    """局面 (PackedSfen) ごとに最初に出てきたレコードの通し番号 (昇順)。"""
-    if len(sfen) == 0:
-        return np.empty(0, dtype=np.int64)
-    _, first = np.unique(sfen, return_index=True)
-    first.sort()
-    return first.astype(np.int64)
+SCAN_CHUNK = 4_000_000  # 重複を調べるとき、1 回に読むレコード数 (160 MB)
+N_BUCKETS = 256  # 一時ファイルに分けるときの数 (ハッシュの上位 8 bit)
+BLOCK = 1 << 20  # 選別の単位のレコード数 (このまとまりごとに、選ぶ局面が決まる)
+
+
+def _hash_words(words: np.ndarray, seed: int, order: tuple[int, ...]) -> np.ndarray:
+    """PackedSfen の 4 語 (n, 4) uint64 から 64bit のハッシュを作る。"""
+    with np.errstate(over="ignore"):
+        h = np.full(len(words), np.uint64(seed))
+        t = np.empty_like(h)
+        for i in order:
+            h ^= words[:, i]
+            h *= np.uint64(0xBF58476D1CE4E5B9)
+            np.right_shift(h, np.uint64(31), out=t)
+            h ^= t
+            h *= np.uint64(0x94D049BB133111EB)
+            np.right_shift(h, np.uint64(29), out=t)
+            h ^= t
+    return h
+
+
+def set_bits(bitmap: np.ndarray, idx: np.ndarray) -> None:
+    """bitmap (1 レコード 1 bit、下位の bit から) の idx (昇順、重複なし) の bit を立てる。"""
+    if len(idx) == 0:
+        return
+    byte = idx >> 3
+    bit = np.left_shift(np.uint8(1), (idx & 7).astype(np.uint8))
+    starts = np.flatnonzero(np.concatenate(([True], byte[1:] != byte[:-1])))
+    bitmap[byte[starts]] |= np.bitwise_or.reduceat(bit, starts)
+
+
+def get_bits(bitmap: np.ndarray, lo: int, hi: int) -> np.ndarray:
+    """bitmap の lo 〜 hi - 1 の bit (bool)。lo は 8 の倍数であること。"""
+    return np.unpackbits(np.asarray(bitmap[lo >> 3:(hi + 7) >> 3]), bitorder="little")[:hi - lo].astype(bool)
+
+
+@dataclass
+class DedupScan:
+    """局面の重複を調べた結果。"""
+    bad_king: int = 0  # 玉の升が壊れたレコードの数 (重複は調べない)
+    first: np.ndarray | None = None  # 局面ごとに最初に出てきたレコードの bit (1 レコード 1 bit)。want_first=False なら None
+    n_unique: int = 0
+    n_once: int = 0  # 1 回だけ出た局面の数
+    n_ge10: int = 0  # 10 回以上出た局面の数
+    max_count: int = 0
+
+
+def dedup_scan(inp: Inputs, want_first: bool, tmp_dir: Path, memory_mib: int, verbose: bool = True) -> DedupScan:
+    """全レコードを少しずつ読んで、局面の重複を調べる。
+
+    局面は PackedSfen の 2 つのハッシュ (64 bit + 32 bit) で見分ける (別の局面を同じとみなす確率は、
+    4 億局面でも 1e-9 ほど)。ハッシュと通し番号 (1 レコード 16 バイト) が --memory-mib に収まればメモリの中で、
+    収まらなければハッシュの上位 8 bit で 256 個の一時ファイル (--tmp-dir) に分けてから 1 つずつ調べる。
+    同じ局面のうち、通し番号の一番小さい (最初に出てきた) レコードを残す。
+    残すレコードは、1 レコード 1 bit の表 (80 億レコードで 1 GB) で返す (以前は通し番号の配列で、8 バイトずつ使っていた)。"""
+    total = inp.total
+    big = total >= 2**32
+    rec_dt = np.dtype([("h1", "<u8"), ("h2", "<u4"), ("idx", "<u8" if big else "<u4")])
+    external = total * rec_dt.itemsize > memory_mib * 2**20
+    files: list = []
+    paths: list[Path] = []
+    mem_parts: list[np.ndarray] = []
+    res = DedupScan(first=np.zeros((total + 7) // 8, dtype=np.uint8) if want_first else None)
+    t0 = time.time()
+    done = 0
+    next_report = 0.1
+    try:
+        if external:
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            tag = f"psv_rescore_dedup_{os.getpid()}_{int(time.time())}"
+            paths = [tmp_dir / f"{tag}_{b:03d}.bin" for b in range(N_BUCKETS)]
+            files = [open(q, "wb") for q in paths]
+            if verbose:
+                print(f"  重複の確認: {total:,} レコードのハッシュが --memory-mib {memory_mib} に収まらないので、"
+                      f"一時ファイル {N_BUCKETS} 個 (合わせて {total * rec_dt.itemsize / 2**30:.1f} GiB) を {tmp_dir} に作ります")
+        for f_i, m in enumerate(inp.maps):
+            base = int(inp.offsets[f_i])
+            for s0 in range(0, len(m), SCAN_CHUNK):
+                part = np.ascontiguousarray(m[s0:s0 + SCAN_CHUNK])
+                n = len(part)
+                raw = part.view(np.uint8).reshape(n, RECORD)
+                k_ok = king_ok(part)
+                res.bad_king += int(n - np.count_nonzero(k_ok))
+                words = np.ascontiguousarray(raw[:, :32]).view("<u8")
+                sel = np.flatnonzero(k_ok)
+                words = words[sel]
+                rec = np.empty(len(sel), dtype=rec_dt)
+                rec["h1"] = _hash_words(words, 0x9E3779B97F4A7C15, (0, 1, 2, 3))
+                rec["h2"] = _hash_words(words, 0x7F4A7C159E3779B9, (3, 1, 2, 0)) >> np.uint64(32)
+                rec["idx"] = sel + (base + s0)
+                del words, sel, raw, part
+                if external:
+                    bucket = (rec["h1"] >> np.uint64(56)).astype(np.uint8)
+                    order = np.argsort(bucket, kind="stable")  # 同じ箱の中では通し番号の順のまま
+                    rec = rec[order]
+                    cuts = np.searchsorted(bucket[order], np.arange(N_BUCKETS + 1))
+                    for b in range(N_BUCKETS):
+                        if cuts[b + 1] > cuts[b]:
+                            rec[cuts[b]:cuts[b + 1]].tofile(files[b])
+                else:
+                    mem_parts.append(rec)
+                done += n
+                if verbose and total >= 50_000_000 and done >= next_report * total:
+                    print(f"  重複の確認: 読み込み {done / total:.0%} ({time.time() - t0:.0f} 秒)", flush=True)
+                    next_report += 0.1
+        for fp in files:
+            fp.close()
+        files = []
+
+        def group(rec: np.ndarray) -> None:
+            if len(rec) == 0:
+                return
+            order = np.lexsort((rec["h2"], rec["h1"]))  # 安定なので、同じ局面の中では通し番号の順
+            h1 = rec["h1"][order]
+            h2 = rec["h2"][order]
+            start = np.ones(len(rec), dtype=bool)
+            start[1:] = (h1[1:] != h1[:-1]) | (h2[1:] != h2[:-1])
+            del h1, h2
+            starts = np.flatnonzero(start)
+            del start
+            counts = np.diff(np.append(starts, len(rec)))
+            res.n_unique += len(starts)
+            res.n_once += int(np.count_nonzero(counts == 1))
+            res.n_ge10 += int(np.count_nonzero(counts >= 10))
+            res.max_count = max(res.max_count, int(counts.max()))
+            if res.first is not None:
+                firsts = rec["idx"][order[starts]].astype(np.int64)
+                firsts.sort()
+                set_bits(res.first, firsts)
+
+        if external:
+            for b, q in enumerate(paths):
+                group(np.fromfile(q, dtype=rec_dt))
+                q.unlink()
+            if verbose:
+                print(f"  重複の確認: 終わり ({time.time() - t0:.0f} 秒)", flush=True)
+        else:
+            group(np.concatenate(mem_parts) if mem_parts else np.empty(0, dtype=rec_dt))
+            mem_parts = []
+        return res
+    finally:
+        for fp in files:
+            fp.close()
+        for q in paths:
+            try:
+                q.unlink()
+            except FileNotFoundError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -191,14 +357,45 @@ def unique_first(sfen: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
-def pct(a: np.ndarray, qs=(0, 1, 10, 50, 90, 99, 100)) -> str:
-    if len(a) == 0:
+PCT_QS = (0, 1, 10, 50, 90, 99, 100)
+
+
+def pct_hist(hist: np.ndarray, offset: int, qs=PCT_QS) -> str:
+    """値ごとの度数 (hist[v + offset]) から、np.percentile(method="lower") と同じ値を求めて並べる。"""
+    n = int(hist.sum())
+    if n == 0:
         return "-"
-    v = np.percentile(a, qs, method="lower")
-    return "  ".join(f"{q}%:{int(x)}" for q, x in zip(qs, v))
+    cum = np.cumsum(hist)
+    out = []
+    for q in qs:
+        qf = np.float64(q) / 100.0
+        k = int(np.floor(n * qf + (1.0 + qf * -1.0) - 1.0))  # numpy の "lower" と同じ計算 (q × (n − 1) の切り捨て)
+        k = min(max(k, 0), n - 1)
+        v = int(np.searchsorted(cum, k, side="right")) - offset
+        out.append(f"{q}%:{v}")
+    return "  ".join(out)
 
 
-def analyze(inp: Inputs, check_sample: int, seed: int) -> None:
+@dataclass
+class ScanStats:
+    """全レコードの手数と静的評価の分布など (少しずつ読んで数える。メモリは数 MB)。"""
+    total: int = 0
+    bad_king: int = 0
+    ply_hist: np.ndarray = field(default_factory=lambda: np.zeros(65536, dtype=np.int64))
+    score_hist: np.ndarray = field(default_factory=lambda: np.zeros(65536, dtype=np.int64))
+    n_move: int = 0
+    n_result: int = 0
+
+    def add(self, recs: np.ndarray, k_ok: np.ndarray) -> None:
+        self.total += len(recs)
+        self.bad_king += int(len(recs) - np.count_nonzero(k_ok))
+        self.ply_hist += np.bincount(recs["ply"], minlength=65536)
+        self.score_hist += np.bincount(recs["score"].astype(np.int32) + 32768, minlength=65536)
+        self.n_move += int(np.count_nonzero(recs["move"]))
+        self.n_result += int(np.count_nonzero(recs["result"]))
+
+
+def print_analysis(inp: Inputs, st: ScanStats, dd: DedupScan | None, dedup_note: str = "") -> None:
     total = inp.total
     print(f"入力 {len(inp.paths)} ファイル / {total:,} レコード ({total * RECORD / 2**30:.2f} GiB)")
     for p, t in zip(inp.paths, inp.tails):
@@ -206,92 +403,300 @@ def analyze(inp: Inputs, check_sample: int, seed: int) -> None:
             print(f"  注意: {p} の末尾 {t} バイトは書きかけなので無視します")
     if total == 0:
         return
-    sfen = inp.column("sfen")
-    ply = inp.column("ply")
-    score = inp.column("score").astype(np.int32)
-    move = inp.column("move")
-    result = inp.column("result")
-    ok = king_ok(sfen)
-    first = unique_first(sfen[ok])
-    n_uni = len(first)
-    print(f"異なる局面 {n_uni:,} ({n_uni / total:.1%})  重複 {total - n_uni:,}")
-    _, counts = np.unique(sfen[ok], return_counts=True)
-    if len(counts):
-        print(f"  同じ局面の出現回数: 平均 {counts.mean():.2f}  最大 {counts.max():,}  "
-              f"1 回だけ {np.mean(counts == 1):.1%}  10 回以上 {np.mean(counts >= 10):.1%}")
-    if (~ok).any():
-        print(f"  玉の升が壊れたレコード {int((~ok).sum()):,} 個 (読み飛ばします)")
-    print(f"gamePly    : {pct(ply)}")
-    print(f"静的評価   : {pct(score)}")
-    a = np.abs(score)
-    print("  |静的評価| : " + "  ".join(f">={t}:{np.mean(a >= t):.1%}" for t in (500, 1000, 2000, 3000, 10000)))
-    if (move != 0).any() or (result != 0).any():
-        print(f"注意: 指し手 ({np.mean(move != 0):.1%}) や勝敗 ({np.mean(result != 0):.1%}) が入ったレコードがあります。"
+    n_ok = total - st.bad_king
+    if dd is not None:
+        n_uni = dd.n_unique
+        print(f"異なる局面 {n_uni:,} ({n_uni / total:.1%})  重複 {n_ok - n_uni:,}")
+        if n_uni:
+            print(f"  同じ局面の出現回数: 平均 {n_ok / n_uni:.2f}  最大 {dd.max_count:,}  "
+                  f"1 回だけ {dd.n_once / n_uni:.1%}  10 回以上 {dd.n_ge10 / n_uni:.1%}")
+    elif dedup_note:
+        print(dedup_note)
+    if n_ok < total:
+        print(f"  玉の升が壊れたレコード {total - n_ok:,} 個 (読み飛ばします)")
+    print(f"gamePly    : {pct_hist(st.ply_hist, 0)}")
+    print(f"静的評価   : {pct_hist(st.score_hist, 32768)}")
+    vals = np.abs(np.arange(65536, dtype=np.int32) - 32768)
+    print("  |静的評価| : " + "  ".join(f">={t}:{int(st.score_hist[vals >= t].sum()) / total:.1%}"
+                                       for t in (500, 1000, 2000, 3000, 10000)))
+    if st.n_move or st.n_result:
+        print(f"注意: 指し手 ({st.n_move / total:.1%}) や勝敗 ({st.n_result / total:.1%}) が入ったレコードがあります。"
               "サンプリングの PSV ではなく、普通の教師の PSV が混ざっていませんか")
+
+
+def sample_indices(total: int, k: int, rng: np.random.Generator) -> np.ndarray:
+    """0 〜 total - 1 から k 個を重複なしで選ぶ (昇順)。メモリは k に比例する分だけ。"""
+    if k >= total:
+        return np.arange(total, dtype=np.int64)
+    if total <= (1 << 26) or k <= total // 50:
+        return np.sort(rng.choice(total, size=k, replace=False))  # k が total の 1/50 以下なら numpy も k に比例
+    got = np.empty(0, dtype=np.int64)
+    while len(got) < k:
+        got = np.union1d(got, rng.integers(0, total, size=int((k - len(got)) * 1.1) + 16))
+    return np.sort(rng.choice(got, size=k, replace=False))
+
+
+def check_positions(inp: Inputs, check_sample: int, seed: int, legacy_ok: np.ndarray | None = None) -> None:
+    """抜き出した局面を cshogi で調べ、王手などの割合を表示する。"""
     if cshogi is None:
         print("(cshogi がないので王手の局面の割合は調べません)")
         return
+    total = inp.total
     rng = np.random.default_rng(seed)
-    idx = ok.nonzero()[0]
-    if check_sample and len(idx) > check_sample:
-        idx = np.sort(rng.choice(idx, check_sample, replace=False))
+    if legacy_ok is not None:
+        # 以前の版と同じ選び方 (レコードが少ないとき。同じ seed なら同じ局面を調べる)
+        idx = legacy_ok.nonzero()[0]
+        if check_sample and len(idx) > check_sample:
+            idx = np.sort(rng.choice(idx, check_sample, replace=False))
+        n_all = len(legacy_ok)
+    else:
+        idx = sample_indices(total, check_sample if check_sample else total, rng)
+        n_all = total
     board = cshogi.Board()
     buf = np.empty(32, dtype=np.uint8)
-    n_check = n_term = n_decl = 0
-    for r in inp.records(idx):
-        buf[:] = np.frombuffer(r["sfen"].tobytes(), dtype=np.uint8)
-        board.set_psfen(buf)
-        n_check += board.is_check()
-        if board.is_game_over():
-            n_term += 1
-        elif board.is_nyugyoku():
-            n_decl += 1
-    n = len(idx)
-    print(f"局面の検査 ({n:,} 局面{'。抜き出し' if n < len(ok) else ''}): 王手されている {n_check / n:.1%}  "
+    n_check = n_term = n_decl = n = 0
+    for a in range(0, len(idx), 1 << 16):
+        recs = inp.records(idx[a:a + (1 << 16)])
+        recs = recs[king_ok(recs)]
+        for r in recs:
+            buf[:] = np.frombuffer(r["sfen"].tobytes(), dtype=np.uint8)
+            board.set_psfen(buf)
+            n += 1
+            n_check += board.is_check()
+            if board.is_game_over():
+                n_term += 1
+            elif board.is_nyugyoku():
+                n_decl += 1
+    if n == 0:
+        return
+    print(f"局面の検査 ({n:,} 局面{'。抜き出し' if n < n_all else ''}): 王手されている {n_check / n:.1%}  "
           f"指し手なし {n_term / n:.2%}  宣言勝ちできる {n_decl / n:.2%}")
+
+
+def scan_stats(inp: Inputs, verbose: bool = True) -> ScanStats:
+    """手数・静的評価の分布を数える (--analyze-only 用。選別のときは count_blocks が同時に数える)。"""
+    st = ScanStats()
+    t0 = time.time()
+    for lo in range(0, inp.total, SCAN_CHUNK):
+        recs = inp.read(lo, min(inp.total, lo + SCAN_CHUNK))
+        st.add(recs, king_ok(recs))
+        if verbose and inp.total >= 50_000_000 and (lo // SCAN_CHUNK) % 25 == 24:
+            print(f"  分布の集計: {(lo + len(recs)) / inp.total:.0%} ({time.time() - t0:.0f} 秒)", flush=True)
+    return st
+
+
+def analyze(inp: Inputs, check_sample: int, seed: int, tmp_dir: Path, memory_mib: int, dedup: bool) -> None:
+    if inp.total == 0:
+        print_analysis(inp, ScanStats(), None)
+        return
+    dd = dedup_scan(inp, False, tmp_dir, memory_mib) if dedup else None
+    st = scan_stats(inp)
+    print_analysis(inp, st, dd, "重複は調べていません (--no-dedup)")
+    legacy_ok = None
+    if inp.total <= (1 << 26):
+        legacy_ok = np.concatenate([king_ok(inp.read(lo, min(inp.total, lo + SCAN_CHUNK)))
+                                    for lo in range(0, inp.total, SCAN_CHUNK)])
+    check_positions(inp, check_sample, seed, legacy_ok)
 
 
 # ---------------------------------------------------------------------------
 # 選別
+#
+# 入力を BLOCK レコードずつのまとまりに分け、まとまりごとに「使える局面」(玉の升が正しい・重複の最初・手数・
+# 静的評価・--sample-rate) を決める。--sample-rate の乱数は (--seed, まとまりの番号) で決まる。
+# --max-positions は、まとまりごとの使える局面の数から、各まとまりで選ぶ数を (全体から一様に選んだのと同じ分布で)
+# 決め、まとまりの中で一様に選ぶ。どれも (--seed, まとまりの番号) だけで決まるので、選んだ局面の一覧を
+# メモリやファイルに持たなくても、何番目の局面かからいつでも同じ局面を求め直せる (80 億局面でも落ちず、
+# 再開も速い)。まとまりごとの使える局面の数は最初に 1 回だけ数えて、<出力>.progress.json に保存する。
 # ---------------------------------------------------------------------------
 
 
-def select(inp: Inputs, cfg: argparse.Namespace) -> tuple[np.ndarray, dict]:
-    """探索し直す局面の通し番号 (昇順) と、選別の内訳。"""
-    info: dict = {"total": inp.total}
-    sfen = inp.column("sfen")
-    ok = king_ok(sfen)
-    info["bad_king"] = int((~ok).sum())
-    if cfg.dedup:
-        sel = ok.nonzero()[0][unique_first(sfen[ok])]
-        info["after_dedup"] = len(sel)
-    else:
-        sel = ok.nonzero()[0].astype(np.int64)
-    del sfen
+def eligible_mask(inp: Inputs, b: int, cfg: argparse.Namespace, first_bits: np.ndarray | None,
+                  stats: ScanStats | None = None, funnel: dict | None = None) -> np.ndarray:
+    """まとまり b の使える局面 (bool)。stats を渡すと手数などの分布を、funnel を渡すと絞り込みの段階ごとの数を数える。"""
+    lo = b * BLOCK
+    hi = min(inp.total, lo + BLOCK)
+    recs = inp.read(lo, hi)
+    m = king_ok(recs)
+    if stats is not None:
+        stats.add(recs, m)
+
+    def count(name: str) -> None:
+        if funnel is not None:
+            funnel[name] = funnel.get(name, 0) + int(np.count_nonzero(m))
+
+    if first_bits is not None:
+        m &= get_bits(first_bits, lo, hi)
+        count("after_dedup")
     if cfg.min_ply > 1 or cfg.max_ply is not None:
-        ply = inp.column("ply")[sel]
-        m = ply >= cfg.min_ply
+        ply = recs["ply"]
+        m &= ply >= cfg.min_ply
         if cfg.max_ply is not None:
             m &= ply <= cfg.max_ply
-        sel = sel[m]
-        info["after_ply"] = len(sel)
+        count("after_ply")
     if cfg.max_static is not None:
-        sc = np.abs(inp.column("score")[sel].astype(np.int32))
-        sel = sel[sc <= cfg.max_static]
-        info["after_static"] = len(sel)
+        m &= np.abs(recs["score"].astype(np.int32)) <= cfg.max_static
+        count("after_static")
+    if cfg.sample_rate < 1.0:
+        m &= np.random.default_rng([cfg.seed & 0xFFFFFFFFFFFFFFFF, 0x5A3E, b]).random(hi - lo) < cfg.sample_rate
+        count("after_rate")
+    return m
+
+
+def allocate(counts: np.ndarray, max_positions: int | None, seed: int) -> np.ndarray:
+    """まとまりごとに選ぶ数。全体の使える局面から max_positions 個を一様に選ぶときの、各まとまりに入る数の分布
+    (超幾何分布。10 億を超える数では二項分布で近似し、合計がちょうど max_positions になるように抑える)。"""
+    counts = np.asarray(counts, dtype=np.int64)
+    total = int(counts.sum())
+    if max_positions is None or total <= max_positions:
+        return counts.copy()
+    rng = np.random.default_rng([seed & 0xFFFFFFFFFFFFFFFF, 0xA110C])
+    k = np.zeros(len(counts), dtype=np.int64)
+    rest_total, rest_pick = total, max_positions
+    for b, c in enumerate(counts.tolist()):
+        if rest_pick == 0:
+            break
+        if c == 0:
+            continue
+        other = rest_total - c
+        if other == 0:
+            x = rest_pick
+        elif c < 10**9 and other < 10**9:
+            x = int(rng.hypergeometric(c, other, rest_pick))
+        else:
+            x = int(rng.binomial(rest_pick, c / rest_total))
+        x = min(c, rest_pick, max(x, rest_pick - other))
+        k[b] = x
+        rest_total -= c
+        rest_pick -= x
+    return k
+
+
+def block_selection(inp: Inputs, b: int, cfg: argparse.Namespace, first_bits: np.ndarray | None,
+                    count: int, take: int) -> np.ndarray:
+    """まとまり b で選ぶ局面の通し番号 (昇順)。"""
+    if take == 0:
+        return np.empty(0, dtype=np.int64)
+    pos = np.flatnonzero(eligible_mask(inp, b, cfg, first_bits)) + b * BLOCK
+    if len(pos) != count:
+        raise SystemExit(f"入力の {b * BLOCK:,} 番目からのレコードが、最初に数えたときと違います "
+                         "(実行中に入力ファイルが変わりましたか)。最初からやり直すなら --force を付けてください")
+    if take < count:
+        pick = np.random.default_rng([cfg.seed & 0xFFFFFFFFFFFFFFFF, 0x5E1EC7, b]).choice(count, size=take, replace=False)
+        pos = pos[np.sort(pick)]
+    return pos.astype(np.int64)
+
+
+class BlockSelection:
+    """選んだ局面を、まとまりごとにその場で求め直す (一覧をメモリに持たない)。"""
+
+    def __init__(self, inp: Inputs, cfg: argparse.Namespace, first_bits: np.ndarray | None,
+                 counts: np.ndarray, take: np.ndarray) -> None:
+        self.inp, self.cfg, self.first_bits = inp, cfg, first_bits
+        self.counts = np.asarray(counts, dtype=np.int64)
+        self.take = np.asarray(take, dtype=np.int64)
+        self.cum = np.concatenate(([0], np.cumsum(self.take)))
+        self.n = int(self.cum[-1])
+        self.cache: dict[int, np.ndarray] = {}
+
+    def block(self, b: int) -> np.ndarray:
+        if b not in self.cache:
+            if len(self.cache) >= 3:
+                self.cache.pop(min(self.cache))
+            self.cache[b] = block_selection(self.inp, b, self.cfg, self.first_bits,
+                                            int(self.counts[b]), int(self.take[b]))
+        return self.cache[b]
+
+    def get(self, s: int, e: int) -> np.ndarray:
+        """s 番目から e - 1 番目に選んだ局面の通し番号。"""
+        out = []
+        b = int(np.searchsorted(self.cum, s, side="right")) - 1
+        while s < e:
+            a = s - int(self.cum[b])
+            n = min(e, int(self.cum[b + 1])) - s
+            if n > 0:
+                out.append(self.block(b)[a:a + n])
+                s += n
+            b += 1
+        return np.concatenate(out) if out else np.empty(0, dtype=np.int64)
+
+
+class ArraySelection:
+    """選んだ局面の一覧を持つ (前の版で始めた探索の続きをするとき用)。"""
+
+    def __init__(self, sel: np.ndarray) -> None:
+        self.sel = sel
+        self.n = len(sel)
+
+    def get(self, s: int, e: int) -> np.ndarray:
+        return self.sel[s:e]
+
+
+@dataclass
+class CountResult:
+    counts: np.ndarray  # まとまりごとの使える局面の数
+    stats: ScanStats
+    funnel: dict  # 絞り込みの段階ごとの数
+    digest: str | None  # 使える局面をすべて選んだときの、選んだ局面の一覧の digest (前の版の進み具合との照合用)
+
+
+def count_blocks(inp: Inputs, cfg: argparse.Namespace, first_bits: np.ndarray | None, want_digest: bool) -> CountResult:
+    """全部のまとまりの使える局面を数える (入力を 1 回読む)。手数などの分布も一緒に数える。"""
+    n_blocks = (inp.total + BLOCK - 1) // BLOCK
+    counts = np.zeros(n_blocks, dtype=np.int64)
+    st = ScanStats()
+    funnel: dict = {}
+    h = hashlib.blake2b(digest_size=16) if want_digest else None
+    t0 = time.time()
+    next_report = 0.1
+    for b in range(n_blocks):
+        m = eligible_mask(inp, b, cfg, first_bits, st, funnel)
+        counts[b] = int(np.count_nonzero(m))
+        if h is not None:
+            h.update((np.flatnonzero(m) + b * BLOCK).astype("<i8").tobytes())
+        done = min(inp.total, (b + 1) * BLOCK)
+        if inp.total >= 50_000_000 and done >= next_report * inp.total:
+            print(f"  選別: 使える局面を数えています {done / inp.total:.0%} ({time.time() - t0:.0f} 秒)", flush=True)
+            next_report += 0.1
+    return CountResult(counts, st, funnel, h.hexdigest() if h is not None else None)
+
+
+def legacy_select(inp: Inputs, cfg: argparse.Namespace, first_bits: np.ndarray | None) -> np.ndarray:
+    """前の版 (進み具合の形式 1) と同じ選び方 (使える局面の一覧を作ってから --sample-rate と --max-positions)。
+
+    前の版で始めた探索の続きをするときだけ使う (一覧をメモリに持つので、80 億局面では使えない)。"""
+    rate, cfg.sample_rate = cfg.sample_rate, 1.0  # まとまりごとの --sample-rate は使わない
+    try:
+        sel = np.concatenate([np.flatnonzero(eligible_mask(inp, b, cfg, first_bits)) + b * BLOCK
+                              for b in range((inp.total + BLOCK - 1) // BLOCK)] or [np.empty(0, np.int64)])
+    finally:
+        cfg.sample_rate = rate
     rng = np.random.default_rng(cfg.seed)
     if cfg.sample_rate < 1.0:
         sel = sel[rng.random(len(sel)) < cfg.sample_rate]
-        info["after_rate"] = len(sel)
     if cfg.max_positions is not None and len(sel) > cfg.max_positions:
         sel = np.sort(rng.choice(sel, cfg.max_positions, replace=False))
-        info["after_max"] = len(sel)
-    info["selected"] = len(sel)
-    return sel.astype(np.int64), info
+    return sel.astype(np.int64)
 
 
 def selection_digest(sel: np.ndarray) -> str:
     return hashlib.blake2b(sel.astype("<i8").tobytes(), digest_size=16).hexdigest()
+
+
+def bitmap_path(output: Path) -> Path:
+    return output.with_name(output.name + ".dedup.bits")
+
+
+def save_bitmap(path: Path, bits: np.ndarray) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    bits.tofile(tmp)
+    os.replace(tmp, path)
+
+
+def load_bitmap(path: Path, total: int) -> np.ndarray | None:
+    if not path.is_file() or path.stat().st_size != (total + 7) // 8:
+        return None
+    return np.fromfile(path, dtype=np.uint8)
 
 
 # ---------------------------------------------------------------------------
@@ -510,6 +915,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--analyze-only", action="store_true", help="解析だけして終わる")
     p.add_argument("--check-sample", type=int, default=20000, metavar="N",
                    help="解析で王手などを調べる局面数 (0 で全局面)")
+    p.add_argument("--memory-mib", type=int, default=1024, metavar="MIB",
+                   help="重複を調べるとき、メモリの中でまとめて扱うハッシュの上限 (1 レコード 16 バイト。並べ替えに"
+                        "この 2〜3 倍のメモリを使う)。超えたら一時ファイル (合わせて 16 バイト × レコード数) に分けて調べる")
+    p.add_argument("--tmp-dir", type=Path, default=None,
+                   help="重複を調べる一時ファイルの置き場 (既定: --output のフォルダ。なければ 1 つ目の入力のフォルダ)")
     eng = p.add_argument_group("エンジン")
     eng.add_argument("--engine", type=Path, help="やねうら王の実行ファイル")
     eng.add_argument("--engine-cwd", type=Path, default=None, help="エンジンの作業フォルダ (既定: 実行ファイルのフォルダ)")
@@ -569,8 +979,12 @@ def main(argv: list[str] | None = None) -> int:
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     cfg.inputs = expand_inputs(cfg.inputs)
     inp = open_inputs(cfg.inputs)
-    analyze(inp, cfg.check_sample, cfg.seed)
+    if cfg.memory_mib < 64:
+        raise SystemExit("--memory-mib は 64 以上を指定してください")
+    if cfg.tmp_dir is None:
+        cfg.tmp_dir = (cfg.output.resolve().parent if cfg.output else cfg.inputs[0].resolve().parent)
     if cfg.analyze_only:
+        analyze(inp, cfg.check_sample, cfg.seed, cfg.tmp_dir, cfg.memory_mib, cfg.dedup)
         return 0
 
     # ---- 引数の確認 ----
@@ -580,6 +994,11 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("cshogi が見つかりません (局面の読み込みと指し手の変換に使います)")
     if cfg.nodes is None and cfg.depth is None and cfg.movetime is None:
         raise SystemExit("探索の量を --nodes / --depth / --movetime のどれかで指定してください")
+    if cfg.depth is not None and cfg.depth < 1:
+        # やねうら王の "go depth 0" は「深さの指定なし」なので、--go-timeout まで読み続けてしまう
+        raise SystemExit("--depth は 1 以上を指定してください (やねうら王では depth 0 は深さの指定なしになります)")
+    if cfg.nodes is not None and cfg.nodes < 1:
+        raise SystemExit("--nodes は 1 以上を指定してください")
     if cfg.workers < 1:
         raise SystemExit("--workers は 1 以上を指定してください")
     if not 0.0 < cfg.sample_rate <= 1.0:
@@ -609,25 +1028,24 @@ def main(argv: list[str] | None = None) -> int:
     cfg.engine_opts = tuple(opts)
     cfg.priority_flags = ysp.set_priority(cfg.priority)
 
-    # ---- 選別 ----
-    sel, info = select(inp, cfg)
-    names = {"after_dedup": "重複を除いて", "after_ply": "手数で絞って", "after_static": "静的評価で絞って",
-             "after_rate": "--sample-rate で", "after_max": "--max-positions で"}
-    print("選別: " + "  →  ".join([f"{inp.total:,}"] + [f"{names[k]} {v:,}" for k, v in info.items() if k in names]))
-    if len(sel) == 0:
-        raise SystemExit("探索する局面がありません")
-    digest = selection_digest(sel)
-    n_chunks = (len(sel) + CHUNK - 1) // CHUNK
-
-    # ---- 再開 ----
+    # ---- 選別と再開 ----
     prog_path = progress_path(cfg.output)
+    bits_path = bitmap_path(cfg.output)
+    if cfg.restart:
+        prog_path.unlink(missing_ok=True)
+        bits_path.unlink(missing_ok=True)
+    old = json.loads(prog_path.read_text(encoding="utf-8")) if prog_path.exists() else None
+    if old is None and cfg.output.exists() and cfg.output.stat().st_size:
+        raise SystemExit(f"{cfg.output} がすでにあります。上書きするなら --force を付けてください")
+    sel_cfg = {"dedup": cfg.dedup, "min_ply": cfg.min_ply, "max_ply": cfg.max_ply,
+               "max_static": cfg.max_static, "sample_rate": cfg.sample_rate,
+               "max_positions": cfg.max_positions, "seed": cfg.seed}
     state = {
         "version": PROGRESS_VERSION,
         "inputs": inp.signature(),
-        "selection": {"dedup": cfg.dedup, "min_ply": cfg.min_ply, "max_ply": cfg.max_ply,
-                      "max_static": cfg.max_static, "sample_rate": cfg.sample_rate,
-                      "max_positions": cfg.max_positions, "seed": cfg.seed},
-        "n_selected": len(sel), "digest": digest, "chunk": CHUNK,
+        "selection": sel_cfg,
+        "mode": "block", "block": BLOCK, "counts": None, "digest": None,
+        "n_selected": 0, "chunk": CHUNK,
         "go": cfg.go_args, "engine": str(cfg.engine), "options": [list(x) for x in cfg.engine_opts],
         "isready_each_chunk": cfg.isready_each_chunk,
         "write": {"score_unit": cfg.score_unit, "skip_mate_scores": cfg.skip_mate_scores,
@@ -636,23 +1054,86 @@ def main(argv: list[str] | None = None) -> int:
                   "result_scale": cfg.result_scale},
         "done_chunks": 0, "output_bytes": 0, "stats": new_stats(),
     }
-    if cfg.restart and prog_path.exists():
-        prog_path.unlink()
-    if prog_path.exists():
-        old = json.loads(prog_path.read_text(encoding="utf-8"))
-        same = all(old.get(k) == state[k] for k in ("version", "inputs", "selection", "n_selected", "digest", "chunk"))
-        if not same:
-            raise SystemExit(f"{prog_path} は別の入力か選別の条件で作られたものです。"
-                             "最初からやり直すなら --force を付けてください")
+    not_same = (f"{prog_path} は別の入力か選別の条件で作られたものです。"
+                "最初からやり直すなら --force を付けてください")
+
+    def first_bits_for_resume() -> np.ndarray | None:
+        """重複の最初のレコードの表 (前回保存したもの。なければ作り直す)。"""
+        if not cfg.dedup:
+            return None
+        bits = load_bitmap(bits_path, inp.total)
+        if bits is None:
+            print(f"重複の表 ({bits_path.name}) がないので作り直します")
+            bits = dedup_scan(inp, True, cfg.tmp_dir, cfg.memory_mib).first
+            save_bitmap(bits_path, bits)
+        return bits
+
+    selection: BlockSelection | ArraySelection
+    if old is not None:
+        ver = old.get("version")
+        if ver not in (1, PROGRESS_VERSION) or any(old.get(k) != state[k] for k in ("inputs", "selection", "chunk")):
+            raise SystemExit(not_same)
+        first_bits = first_bits_for_resume()
+        if ver == PROGRESS_VERSION and old.get("mode") == "block":
+            if old.get("block") != BLOCK:
+                raise SystemExit(not_same)
+            counts = np.asarray(old["counts"], dtype=np.int64)
+            selection = BlockSelection(inp, cfg, first_bits, counts, allocate(counts, cfg.max_positions, cfg.seed))
+            state["counts"] = old["counts"]
+        else:
+            # 前の版 (進み具合の形式 1) で始めた探索の続き。--sample-rate も --max-positions も使っていなければ、
+            # 選ぶ局面は今の版と同じなので、確かめてから今の形式に切り替える。使っていれば前の版の選び方で続ける
+            digest = old.get("digest")
+            if cfg.sample_rate >= 1.0:
+                print("前の版で始めた探索の続きです。選んだ局面が同じか確かめています")
+                cr = count_blocks(inp, cfg, first_bits, want_digest=True)
+                n_all = int(cr.counts.sum())
+                if cfg.max_positions is None or n_all <= cfg.max_positions:
+                    if cr.digest != digest or n_all != old.get("n_selected"):
+                        raise SystemExit(not_same)
+                    selection = BlockSelection(inp, cfg, first_bits, cr.counts, cr.counts)
+                    state["counts"] = cr.counts.tolist()
+                    digest = None
+            if digest is not None:
+                print("前の版で始めた探索の続きです (前の版の選び方で選び直します。選んだ局面の一覧をメモリに持ちます)")
+                sel = legacy_select(inp, cfg, first_bits)
+                if selection_digest(sel) != digest:
+                    raise SystemExit(not_same)
+                selection = ArraySelection(sel)
+                state["mode"], state["digest"] = "array", digest
+        state["n_selected"] = selection.n
+        if old.get("n_selected") != selection.n:
+            raise SystemExit(not_same)
         for k in ("go", "engine", "options", "write", "isready_each_chunk"):
             if old.get(k) != state[k]:
                 log.warning("前回と %s の設定が違います (前回: %s)。続きはこの設定で探索します", k, old.get(k))
         state["done_chunks"], state["output_bytes"], state["stats"] = old["done_chunks"], old["output_bytes"], old["stats"]
         if not cfg.output.exists() or cfg.output.stat().st_size < state["output_bytes"]:
             raise SystemExit(f"{cfg.output} が前回より短くなっています。最初からやり直すなら --force を付けてください")
-        print(f"再開: {state['done_chunks'] * CHUNK:,} / {len(sel):,} 局面まで済み")
-    elif cfg.output.exists() and cfg.output.stat().st_size and not cfg.restart:
-        raise SystemExit(f"{cfg.output} がすでにあります。上書きするなら --force を付けてください")
+        print(f"再開: {min(state['done_chunks'] * CHUNK, selection.n):,} / {selection.n:,} 局面まで済み")
+    else:
+        dd = dedup_scan(inp, True, cfg.tmp_dir, cfg.memory_mib) if cfg.dedup else None
+        first_bits = dd.first if dd is not None else None
+        cr = count_blocks(inp, cfg, first_bits, want_digest=False)
+        print_analysis(inp, cr.stats, dd, "重複は調べていません (--no-dedup)")
+        check_positions(inp, cfg.check_sample, cfg.seed)
+        take = allocate(cr.counts, cfg.max_positions, cfg.seed)
+        selection = BlockSelection(inp, cfg, first_bits, cr.counts, take)
+        info = dict(cr.funnel)
+        if selection.n < int(cr.counts.sum()):
+            info["after_max"] = selection.n
+        names = {"after_dedup": "重複を除いて", "after_ply": "手数で絞って", "after_static": "静的評価で絞って",
+                 "after_rate": "--sample-rate で", "after_max": "--max-positions で"}
+        print("選別: " + "  →  ".join([f"{inp.total:,}"] + [f"{names[k]} {info[k]:,}" for k in names if k in info]))
+        if selection.n == 0:
+            raise SystemExit("探索する局面がありません")
+        state["counts"] = cr.counts.tolist()
+        state["n_selected"] = selection.n
+        if first_bits is not None:
+            save_bitmap(bits_path, first_bits)
+        del dd
+    n_sel = selection.n
+    n_chunks = (n_sel + CHUNK - 1) // CHUNK
     out_f = open(cfg.output, "r+b" if state["output_bytes"] else "wb")
     out_f.truncate(state["output_bytes"])
     out_f.seek(state["output_bytes"])
@@ -665,14 +1146,14 @@ def main(argv: list[str] | None = None) -> int:
     workers: list[Worker] = []
     workers_lock = threading.Lock()
 
-    def task(ci: int) -> ChunkResult | None:
+    def task(ci: int, gidx: np.ndarray) -> ChunkResult | None:
         w = getattr(local, "w", None)
         if w is None:
             with workers_lock:
                 w = Worker(cfg, len(workers), io_log)
                 workers.append(w)
             local.w = w
-        return w.run_chunk(inp.records(sel[ci * CHUNK:(ci + 1) * CHUNK]), stop)
+        return w.run_chunk(inp.records(gidx), stop)
 
     t0 = time.monotonic()
     start_chunk = state["done_chunks"]
@@ -683,11 +1164,12 @@ def main(argv: list[str] | None = None) -> int:
     interrupted = False
     error: BaseException | None = None
     pool = ThreadPoolExecutor(max_workers=cfg.workers, thread_name_prefix="rescore")
-    print(f"探索: {len(sel) - start_chunk * CHUNK:,} 局面 / エンジン {cfg.workers} 個 / go {cfg.go_args}")
+    print(f"探索: {n_sel - start_chunk * CHUNK:,} 局面 / エンジン {cfg.workers} 個 / go {cfg.go_args}")
     try:
         while state["done_chunks"] < n_chunks:
             while not stop.is_set() and next_submit < n_chunks and len(pending) + len(done) < cfg.workers * 4:
-                pending[next_submit] = pool.submit(task, next_submit)
+                gidx = selection.get(next_submit * CHUNK, min(n_sel, (next_submit + 1) * CHUNK))
+                pending[next_submit] = pool.submit(task, next_submit, gidx)
                 next_submit += 1
             if not pending:
                 break
@@ -711,11 +1193,11 @@ def main(argv: list[str] | None = None) -> int:
                 last_save = now
             if now - last_report >= 60:
                 last_report = now
-                fin = min(state["done_chunks"] * CHUNK, len(sel))
+                fin = min(state["done_chunks"] * CHUNK, n_sel)
                 rate = (fin - start_chunk * CHUNK) / max(now - t0, 1e-9)
-                eta = (len(sel) - fin) / rate if rate > 0 else float("inf")
-                log.info("%s / %s 局面 (%.1f%%)  %.1f 局面/秒  残り %s  書き出し %s", f"{fin:,}", f"{len(sel):,}",
-                         100 * fin / len(sel), rate, fmt_eta(eta), f"{state['stats']['written']:,}")
+                eta = (n_sel - fin) / rate if rate > 0 else float("inf")
+                log.info("%s / %s 局面 (%.1f%%)  %.1f 局面/秒  残り %s  書き出し %s", f"{fin:,}", f"{n_sel:,}",
+                         100 * fin / n_sel, rate, fmt_eta(eta), f"{state['stats']['written']:,}")
     except KeyboardInterrupt:
         interrupted = True
         print("\n中断します (探索中の局面が終わるのを待っています。もう一度 Ctrl+C で強制終了)")
@@ -742,16 +1224,17 @@ def main(argv: list[str] | None = None) -> int:
         if io_log:
             io_log.close()
 
-    searched = min(state["done_chunks"] * CHUNK, len(sel))
+    searched = min(state["done_chunks"] * CHUNK, n_sel)
     print_stats(state["stats"], searched, cfg.score_unit)
     if error is not None:
         log.error("止めました: %s", error)
-        print(f"続きから再開するには同じコマンドをもう一度実行してください ({searched:,} / {len(sel):,} 局面まで済み)")
+        print(f"続きから再開するには同じコマンドをもう一度実行してください ({searched:,} / {n_sel:,} 局面まで済み)")
         return 1
     if interrupted or state["done_chunks"] < n_chunks:
-        print(f"続きから再開するには同じコマンドをもう一度実行してください ({searched:,} / {len(sel):,} 局面まで済み)")
+        print(f"続きから再開するには同じコマンドをもう一度実行してください ({searched:,} / {n_sel:,} 局面まで済み)")
         return 1
     prog_path.unlink()
+    bits_path.unlink(missing_ok=True)
     print(f"完了: {cfg.output} ({state['output_bytes'] // RECORD:,} 局面, {time.monotonic() - t0:.0f} 秒)")
     return 0
 

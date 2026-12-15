@@ -14,6 +14,9 @@ yo_selfplay_psv.py は 1 局分の局面をまとめて書き出すので、シ�
     最後の局面の gamePly が --max-moves - --ply-margin 以上なら最大手数の引き分けとみなす。
     千日手で 320 手近くまで続いた対局をまれに取り違えるが、量は無視できる。
 
+大きな入力 (数十億局面): 対局ごとの値は 1 局 40 バイトほどの配列で持つ (以前は 1 局 250 バイトほど使い、
+数千万局では足りなくなった)。対局の切れ目が多すぎる (シャッフル後のファイル) ときは止める。
+
 千日手 (repetition) の引き分けは残す。シャッフル (psv_shuffle.py) や psv_split.py の前にかける。
 
 例:
@@ -23,6 +26,7 @@ yo_selfplay_psv.py は 1 局分の局面をまとめて書き出すので、シ�
 
 import argparse
 import json
+from array import array
 import logging
 import os
 import re
@@ -62,13 +66,16 @@ def find_games(mm: np.memmap, total: int) -> tuple[np.ndarray, np.ndarray, np.nd
     """各対局の (先頭の局面番号, 最後の gamePly, 全局面が引き分けか) を返す。
 
     チャンクごとに numpy でまとめて計算する (以前は対局ごとに Python のループを回していた)。
+    1 局あたり 8 + 2 + 1 バイト (以前は 24 バイト) なので、数千万局でもメモリに収まる。
+    対局の切れ目が多すぎる (シャッフル後のファイルなど) ときは止める。
     """
     starts = [np.array([0], dtype=np.int64)]
-    nonzero_counts = []  # 対局ごとの「勝敗が 0 でない局面」の数 (チャンクをまたぐ対局は足し合わせる)
+    all_draw_parts = []  # 対局ごとの「勝敗が 0 でない局面がない」(チャンクをまたぐ対局は足し合わせてから)
     last_ply_parts = []
     t0, last = time.monotonic(), [0.0]
     prev_ply = None
     carry_nonzero = 0
+    n_games = 1
     for lo in range(0, total, CHUNK):
         hi = min(total, lo + CHUNK)
         block = np.asarray(mm[lo:hi])
@@ -86,22 +93,26 @@ def find_games(mm: np.memmap, total: int) -> tuple[np.ndarray, np.ndarray, np.nd
         if len(local):
             done = seg[:-1].copy()  # このチャンクの中で終わった対局 (先頭は前のチャンクから続いていた対局)
             done[0] += carry_nonzero
-            nonzero_counts.append(done)
+            all_draw_parts.append(done == 0)
             # 終わった対局の最後の gamePly (チャンクの先頭で終わったなら前のチャンクの最後の局面)
             last_ply_parts.append(np.where(local > 0, ply[np.maximum(local - 1, 0)].astype(np.int64),
-                                           -1 if prev_ply is None else prev_ply))
+                                           -1 if prev_ply is None else prev_ply).astype(np.int32))
             carry_nonzero = int(seg[-1])
         else:
             carry_nonzero += int(seg[0])
         starts.append(local.astype(np.int64) + lo)
+        n_games += len(local)
+        if n_games > (1 << 20) and n_games * 4 > hi:
+            raise SystemExit(f"対局の切れ目が多すぎます ({hi:,} 局面で {n_games:,} 局)。シャッフル後のファイルではありませんか。"
+                             "このスクリプトはシャッフル前の PSV (yo_selfplay_psv.py の出力) に使ってください")
         prev_ply = int(ply[-1])
         progress("対局の切れ目を探しています", hi / total, t0, last)
-    nonzero_counts.append(np.array([carry_nonzero], dtype=np.int64))
-    last_ply_parts.append(np.array([prev_ply], dtype=np.int64))
+    all_draw_parts.append(np.array([carry_nonzero == 0]))
+    last_ply_parts.append(np.array([prev_ply], dtype=np.int32))
     print(file=sys.stderr)
     starts_a = np.concatenate(starts)
-    return (starts_a, np.concatenate(last_ply_parts).astype(np.int64),
-            np.concatenate(nonzero_counts) == 0)
+    del starts
+    return starts_a, np.concatenate(last_ply_parts), np.concatenate(all_draw_parts)
 
 
 def align_games(psv_len: np.ndarray, js_len: np.ndarray, window: int = 16, run: int = 8) -> tuple[np.ndarray, np.ndarray]:
@@ -185,9 +196,15 @@ def align_games(psv_len: np.ndarray, js_len: np.ndarray, window: int = 16, run: 
     return mp, mj
 
 
-def read_kifu(path: Path) -> tuple[list[tuple[int, str, int]], int]:
-    """JSONL の各行から (局番号, 終局理由, PSV に書いた局面数) を読む。書きかけの最後の行は読まない。"""
-    out = []
+def read_kifu(path: Path) -> tuple[np.ndarray, np.ndarray, list[str], int]:
+    """JSONL の各行の (PSV に書いた局面数, 終局理由の番号) を読む。書きかけの最後の行は読まない。
+
+    戻り値: (局面数 int32, 終局理由の番号 uint16, 終局理由の一覧, 読んだバイト数)。
+    1 局 6 バイトの配列で持つ (以前は Python のタプルで 1 局 200 バイトほど使い、数千万局では足りなくなった)。
+    """
+    written = array("i")
+    reason_ids = array("H")
+    reasons: dict[str, int] = {}
     size = path.stat().st_size
     t0, last = time.monotonic(), [0.0]
     done = 0
@@ -204,16 +221,26 @@ def read_kifu(path: Path) -> tuple[list[tuple[int, str, int]], int]:
                 continue
             mg, mr = _RE_GAME.match(s), _RE_REASON.search(s)
             if mg and mr and s.endswith(b"}"):
-                out.append((int(mg.group(1)), json.loads(b'"' + mr.group(1) + b'"'), s.count(_WRITTEN)))
+                reason, w = json.loads(b'"' + mr.group(1) + b'"'), s.count(_WRITTEN)
             else:
-                g = json.loads(s)
-                out.append((int(g.get("game", -1)), str(g.get("reason", "?")),
-                            sum(1 for d in g["plies"] if d.get("written"))))
+                try:
+                    g = json.loads(s)
+                    reason, w = str(g.get("reason", "?")), sum(1 for d in g["plies"] if d.get("written"))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    raise SystemExit(f"{path} の {len(written) + 1:,} 行目 (空行を除く) が読めません。"
+                                     f"psv_check.py <PSV> --kifu {path} --fix で直したファイルを使ってください") from None
+            rid = reasons.get(reason)
+            if rid is None:
+                rid = reasons[reason] = len(reasons)
+            written.append(w)
+            reason_ids.append(rid)
             if size > (1 << 28):
                 progress("棋譜を読んでいます", done / size, t0, last)
     if size > (1 << 28):
         print(file=sys.stderr)
-    return out, complete_bytes
+    w_a = np.frombuffer(written, dtype=np.int32).copy() if len(written) else np.zeros(0, dtype=np.int32)
+    r_a = np.frombuffer(reason_ids, dtype=np.uint16).copy() if len(reason_ids) else np.zeros(0, dtype=np.uint16)
+    return w_a, r_a, list(reasons), complete_bytes
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -253,26 +280,24 @@ def main(argv: list[str] | None = None) -> int:
     logging.info("入力 %s: %s 局面", src, f"{total:,}")
     starts, last_ply, all_draw = find_games(mm, total)
     n_games = len(starts)
-    ends = np.append(starts[1:], total)
-    lengths = ends - starts
+    lengths = np.diff(np.append(starts, total)).astype(np.int32)
     logging.info("対局 %s 局 (うち全局面が引き分けの対局 %s 局)", f"{n_games:,}", f"{int(all_draw.sum()):,}")
 
-    kifu_lines = None
     if args.kifu is not None:
-        kifu_lines, kifu_bytes = read_kifu(args.kifu)
+        kifu_w, kifu_reason, reason_names, kifu_bytes = read_kifu(args.kifu)
         # 1 局面も書かなかった対局は PSV に現れないので除いて突き合わせる
-        written = [(i, r, w) for i, (_, r, w) in enumerate(kifu_lines) if w > 0]
-        js_len = np.array([w for _, _, w in written], dtype=np.int64)
-        mp, mj = align_games(lengths.astype(np.int64), js_len)
+        w_rows = np.flatnonzero(kifu_w > 0)  # 書いた局の JSONL の行番号 (空行を除く)
+        js_len = kifu_w[w_rows].astype(np.int64)
+        mp, mj = align_games(lengths, js_len)
         if not len(mp):
-            raise SystemExit(f"PSV と JSONL が対応しません (PSV {n_games:,} 局 / JSONL {len(written):,} 局)。"
+            raise SystemExit(f"PSV と JSONL が対応しません (PSV {n_games:,} 局 / JSONL {len(w_rows):,} 局)。"
                              "ファイルの組み合わせを確認するか、--kifu を付けずに PSV だけで判定してください")
         head = int(mp[0])
         matched = np.zeros(n_games, dtype=bool)
         matched[mp] = True
         extra_psv = np.nonzero(~matched)[0]
         extra_psv = extra_psv[extra_psv >= head]
-        n_extra_js = len(written) - len(mj)
+        n_extra_js = len(w_rows) - len(mj)
         tail_only = len(extra_psv) == 1 and int(extra_psv[0]) == n_games - 1 and n_extra_js == 0
         if (len(extra_psv) and not tail_only) or n_extra_js:
             raise SystemExit(f"PSV と JSONL の局の並びが合いません (JSONL にない局 {len(extra_psv):,} / PSV にない局 "
@@ -280,8 +305,8 @@ def main(argv: list[str] | None = None) -> int:
                              "--kifu を付けずに PSV だけで判定してください")
         heuristic = all_draw & (last_ply >= args.max_moves - args.ply_margin)
         drop = heuristic.copy()  # JSONL のない局 (先頭の分と、書きかけで止まった最後の 1 局) は PSV だけで決める
-        reason = np.array([written[int(j)][1] for j in mj], dtype=object)
-        drop[mp] = reason == "max_moves"
+        max_id = reason_names.index("max_moves") if "max_moves" in reason_names else -1
+        drop[mp] = kifu_reason[w_rows[mj]] == max_id
         if np.any(drop[mp] & ~all_draw[mp]):
             raise SystemExit("JSONL で max_moves なのに PSV で勝敗が付いている対局があります。ファイルの組み合わせを確認してください")
         if head:
@@ -294,7 +319,7 @@ def main(argv: list[str] | None = None) -> int:
         drop = all_draw & (last_ply >= args.max_moves - args.ply_margin)
 
     keep_games = ~drop
-    n_drop, pos_drop = int(drop.sum()), int(lengths[drop].sum())
+    n_drop, pos_drop = int(drop.sum()), int(lengths[drop].sum(dtype=np.int64))
     draw_kept = int((all_draw & keep_games).sum())
 
     # 残す対局の連続した区間をまとめてコピーする (区間は numpy で求め、memmap の範囲をそのまま書く)
@@ -305,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     run_a, run_b = np.flatnonzero(edge == 1), np.flatnonzero(edge == -1)  # 残す対局の区間 [run_a, run_b)
     with open(tmp, "wb") as out:
         for k0, k1 in zip(run_a.tolist(), run_b.tolist()):
-            a, b = int(starts[k0]), int(ends[k1 - 1])
+            a, b = int(starts[k0]), int(starts[k1]) if k1 < n_games else total
             for lo in range(a, b, CHUNK):
                 hi = min(b, lo + CHUNK)
                 out.write(mm[lo:hi])
@@ -320,7 +345,6 @@ def main(argv: list[str] | None = None) -> int:
     logging.info("出力 %s: %s 局 %s 局面", args.output, f"{n_games - n_drop:,}", f"{written_pos:,}")
 
     if args.kifu_out is not None:
-        w_rows = np.array([i for i, _, _ in written], dtype=np.int64)  # written[j] の JSONL の行番号
         drop_rows = set(w_rows[mj[drop[mp]]].tolist())
         tmpk = args.kifu_out.with_name(args.kifu_out.name + ".tmp")
         with args.kifu.open("rb", buffering=1 << 20) as f, open(tmpk, "wb") as out:
