@@ -61,10 +61,8 @@ Windows のコマンドプロンプトだけで回せるようにしています
 | `psv_shuffle.py` | PSV を 1 本にまとめてシャッフルする。`--dedup` で同じ局面をまとめる。メモリより大きなファイルも扱える | 不要 |
 | `psv_fit_scale.py` | 評価値と勝敗から、勝率の係数 S を推定する (BulletOu の `wrm_target_scaling` などに使う)。FV_SCALE の分からない評価関数の FV_SCALE の推定、信頼区間、グラフも | 不要 (グラフは matplotlib) |
 | `psv_dup_stats.py` | 同じ局面がいくつあるか数え、多い順の一覧 (TSV) や開始局面ファイルを作る | 必要 |
-| `psv_to_pack.py` | シャッフル前の PSV から、対局単位の棋譜 `.pack` を作る (BulletOu の progress-train 用) | 必要 |
 | `psv_rescore.py` | やねうら王の探索木サンプリング (`ENABLE_SEARCH_TREE_SAMPLING`) の PSV を解析し、重複を除いて探索し直し、評価値と最善手を入れて書き出す。探索し直す探索の木の局面も集められる。止めても続きから再開できる | 必要 |
-| `kifujsonl_to_kif.py` | 生成時の棋譜 (JSONL) を KIF / KIFU / KI2 / KI2U / CSA に変換する (既定は ShogiGUI 形式の KIF、Shift_JIS) | KI2 だけ必要 |
-| `kifu_to_psv.py` | 手持ちの棋譜 (KIF / KIFU / KI2 / KI2U / CSA。floodgate の棋譜など) を PSV に変換する。評価値はあとで `psv_rescore.py --keep-result` で入れる | 必要 |
+| `kifu_convert.py` | 棋譜・教師データの形式を相互に変換する (kif / kifu / ki2 / ki2u / csa / sfen / psv / hcpe / hcpe3 / pack / kifujsonl)。手持ちの棋譜を PSV に (評価値はあとで `psv_rescore.py --keep-result` で入れる)、生成時の棋譜 (JSONL) を ShogiGUI で見る KIF に、シャッフル前の PSV を BulletOu の progress-train 用の `.pack` に、など。書けない情報・補った情報を最後に表示する | 必要 |
 | `selfplay_match.py` | USI エンジンどうしを対局させ、勝率・Elo・SPRT を出す。棋譜は CSA で保存 | 必要 |
 
 どのスクリプトも `--help` を付けて実行すると、すべてのオプションと説明が表示されます。
@@ -292,7 +290,7 @@ flowchart TD
     F --> G["7. BulletOu で学習<br>nn.bin"]
     G --> Q["8. qsearch_psv で局面を静かな局面に置き換え<br>やねうら王のコマンド"]
     Q --> E2["psv_dup_stats → psv_shuffle"] --> G2["もう一度学習"]
-    D --> P["9. 進行度<br>psv_to_pack → progress-train → progress.bin"]
+    D --> P["9. 進行度<br>kifu_convert --to pack → progress-train → progress.bin"]
     P --> G2
     G --> M["10. 強さの確認<br>selfplay_match"]
     G2 --> M
@@ -335,7 +333,7 @@ python C:\ShogiScripts\PsvTools\psv_fit_scale.py S-ref.psv    --sample 100000000
 2 つの列が近ければ、S がうまく推定できています。
 
 > 測定用の PSV でも、`psv_dup_stats.py` で序盤の局面の偏りを見たり、
-> `kifujsonl_to_kif.py` で棋譜を ShogiGUI で見たりして、生成の設定がおかしくないか確かめておくと安心です。
+> `kifu_convert.py` で棋譜を KIF にして ShogiGUI で見たりして、生成の設定がおかしくないか確かめておくと安心です。
 
 ### ステップ 1: 教師データを作る (`yo_selfplay_psv.py`)
 
@@ -502,7 +500,7 @@ python C:\ShogiScripts\PsvTools\psv_exclude.py test_nomax.psv --exclude teacher_
 - 検証用だけをメモリに読み、学習用は順に読み流すだけなので、学習用が何 GB あってもメモリは検証用の大きさ程度で済みます。
 - 取り除いた数を、学習用のファイルごとと手数の帯ごとに表示します。`--dry-run` を付けると数えるだけで書き出しません。
 - 序盤の局面は検証用からほとんど消えるので、検証の局面の分布が変わります。取り除く前の検証用で測った損失とは比べられません。
-- 出力は局の途中の局面が抜けるので、`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`psv_to_pack.py` には使いません
+- 出力は局の途中の局面が抜けるので、`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`kifu_convert.py` (psv の入力) には使いません
   (それらは先にかけます)。
 
 ```bat
@@ -626,7 +624,7 @@ K は、`teacher_qs.psv` で推定し直した値を使います。置き換え�
 そのあと、ステップ 7 と同じように局面数を数えて設定ファイルを直し、`train_qs.psv` / `test_qs.psv` で学習します。
 
 > **注意:** `qsearch_psv` の出力は、局面が置き換わっているので「対局の順に並んだ PSV」ではなくなっています。
-> `psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`psv_to_pack.py` は、
+> `psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`kifu_convert.py` (psv の入力) は、
 > **置き換える前の PSV** (`teacher_nomax.psv` など) に使ってください。
 
 ### ステップ 8b (追加): 探索木の局面を集めて評価値を入れ直す (`ENABLE_SEARCH_TREE_SAMPLING` → `psv_rescore.py`)
@@ -819,7 +817,7 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py D:\work\tree.w*.psv --output tree
 **3. 学習に混ぜる**
 
 - `--result-scale` を付けなかったときは、出力の**勝敗はすべて 0 (引き分け)** です。学習では勝敗の項を使わない設定にするか、自己対局の教師と混ぜる割合に気をつけてください。
-- 出力の局面は対局の順に並んでいないので、`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`psv_to_pack.py` には使いません。
+- 出力の局面は対局の順に並んでいないので、`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`kifu_convert.py` (psv の入力) には使いません。
   学習用と検証用に分けるときは、集める段階で別々のファイルに書いておくのが簡単です
   (たとえば `tree.w00.psv` だけを検証用にして、学習用は `tree.w0[1-9].psv` で探索し直すなど。
   同じ局面が両方に入ることがあるので、検証用からは `psv_exclude.py` で学習用の局面を取り除きます)。
@@ -827,20 +825,22 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py D:\work\tree.w*.psv --output tree
 - ほかの教師データと一緒に、ステップ 6 の `psv_shuffle.py` でまとめてシャッフルできます。
   勝敗は評価値から引いた値なので、`--eval-only` の方に書きます (`--eval-only branch.psv tree_rescored.psv`)。
 
-### ステップ 9 (追加): 進行度の分類器を作る (`psv_to_pack.py` → BulletOu `progress-train`)
+### ステップ 9 (追加): 進行度の分類器を作る (`kifu_convert.py --to pack` → BulletOu `progress-train`)
 
 SFNN の LayerStack や入力で「対局の進み具合 (序盤・中盤・終盤)」を使うときは、
 進行度の分類器 `progress.bin` を先に学習しておきます。それには対局単位の棋譜 `.pack` が必要です。
 
 ```bat
 rem シャッフル前・最大手数を除いた PSV から .pack を作る
-python C:\ShogiScripts\PsvTools\psv_to_pack.py teacher_nomax.psv -o teacher_nomax.pack --jobs 8
+python C:\ShogiScripts\PsvTools\kifu_convert.py teacher_nomax.psv --to pack -o teacher_nomax.pack --jobs 8
 
 rem BulletOu で進行度を学習する
 bulletou progress-train --teacher teacher_nomax.pack --output progress.bin --epochs 5 > progress-train-log.txt 2>&1
 ```
 
 - 終局していない対局 (最大手数) を「終盤」として教えないように、`teacher_nomax.psv` から作ります。
+- 局面の抜け・途中の開始局面・勝敗の食い違い・非合法手のある壊れた対局は書きません (書いた数・除いた数を最後に表示します)。
+  つながる所ごとに別の対局として書くなら `--broken split` を付けます。
 - できた `progress.bin` は、BulletOu の設定ファイルの `sfnn_progress_bin` に指定します。
   アーキテクチャ名には、進行度を使う接尾辞 (例: `_progress8`。BulletOu パッチを使うなら `_l1progress8` なども) を付けます。
 
@@ -869,38 +869,86 @@ python C:\ShogiScripts\PsvTools\selfplay_match.py ^
 
 ### その他の便利なスクリプト
 
-**手持ちの棋譜を教師にする** (`kifu_to_psv.py` → `psv_rescore.py --keep-result`)
+**棋譜・教師データの形式を変換する** (`kifu_convert.py`)
+
+kif / kifu / ki2 / ki2u / csa / sfen / psv / hcpe / hcpe3 / pack / kifujsonl のどれからどれへも変換します。
+以前の `kifu_to_psv.py`・`kifujsonl_to_kif.py`・`psv_to_pack.py` の役目もこれ 1 本にまとめました。
+**用途ごとのコマンドの例は `kifu_convert.py --help` の最後**にも載っています。
+
+```bat
+rem 対局の順の PSV (yo_selfplay_psv.py の出力など) を、1 局 1 ファイルの KIF にする
+python C:\ShogiScripts\PsvTools\kifu_convert.py teacher.psv --to kif -o kif
+
+rem floodgate の棋譜を hcpe3 と pack に (out\games.hcpe3 と out\games.pack)
+python C:\ShogiScripts\PsvTools\kifu_convert.py D:\kifu\floodgate --to hcpe3 pack -o out --jobs 8
+
+rem 1 ファイルの形式を 1 つだけ書くときは、-o にファイル名を指定できる
+python C:\ShogiScripts\PsvTools\kifu_convert.py games.hcpe3 --to psv -o games.psv
+```
+
+- 入力の形式は拡張子で決めます (`.kif .kifu .ki2 .ki2u .csa .sfen .usi .txt .psv .bin .hcpe .hcpe3 .pack .jsonl`。`--from` で指定も可)。
+  フォルダを指定すると、中の対応するファイルをすべて (サブフォルダも、名前の順に) 読みます。一覧のファイルを `--input-list` で渡すこともできます。
+- kif / kifu / ki2 / ki2u / csa は 1 局 1 ファイルで `-o` のフォルダに書きます (入力が棋譜ファイルなら同じ名前、それ以外は `game000001` から)。
+  sfen / psv / hcpe / hcpe3 / pack / kifujsonl は全局を 1 ファイルに書きます (`-o` のフォルダの `games.<拡張子>`。`--stem` で名前を変えられます)。
+  書き終わるまでは `.tmp` の名前で書くので、途中で止めても中途半端なファイルは残りません。
+- **psv / hcpe はシャッフルしていないもの**を前提にします。レコードの局面に指し手を指すと次のレコードの局面になる (psv は gamePly も 1 増える) 所を
+  同じ対局とみなして 1 局ずつに分けます。シャッフルしたファイルは始めに調べて止めます。
+- `--jobs 8` のように付けると、棋譜はファイルごと、psv は 100 万レコードほどずつ (対局の切れ目で) 分けて並べて変換します。出力は `--jobs 1` と同じです。
+- 形式によって持てる情報が違います。消えた情報と補った情報は、最後に「変わった情報」として形式ごとに数を表示します。
+
+| 形式 | 勝敗 | 終局理由 | 評価値 | 開始の手数 | 対局者名・ヘッダ | 消費時間 | コメント |
+|---|---|---|---|---|---|---|---|
+| kif / kifu | ○ | ○ | ○ (ShogiGUI の「**解析 0 … 評価値」の行) | ○ | ○ | ○ (秒) | ○ |
+| ki2 / ki2u | ○ | ○ | ○ (同上) | ○ | ○ | × | ○ |
+| csa | ○ | ○ | ○ (floodgate の「'** 値」) | × | ○ (CSA にない項目は「'項目：値」) | ○ (秒) | ○ |
+| sfen | × | × | × | ○ | × | × | × |
+| psv | ○ | 推し量る | ○ | ○ | × | × | × |
+| hcpe | ○ | 推し量る | ○ | × | × | × | × |
+| hcpe3 | ○ | 千日手・入玉・最大手数の印 | ○ (候補手と訪問回数も) | × | × | × | × |
+| pack | ○ | ○ | ○ | ○ | × | × | × |
+| kifujsonl | ○ | ○ | ○ (yo_selfplay の解析値も) | ○ | ○ | ○ (ミリ秒) | ○ |
+
+- 評価値のない局面は psv / hcpe / hcpe3 には 0、pack には「評価値なし」(32002) を書きます (`--skip-no-score` なら psv / hcpe には書きません)。
+  評価値の数値は換算せずにそのまま運びます (やねうら王・dlshogi・ShogiGUI の解析で尺度が違っても同じ数)。
+- 勝敗の分からない対局 (sfen の入力・中断した棋譜) は、psv / hcpe / hcpe3 / pack には既定では書きません (`--unknown-result draw` で引き分けとして書きます)。
+- hcpe3 に候補手のない対局 (棋譜からの変換) を書くときは、指した手 1 つ (訪問回数 1) を候補手にします (dlshogi は候補手のない局面を学習に使わないため)。
+- KIF / KI2 の変化 (分岐) は本譜だけを読みます。平手・駒落ち・局面図 (BOD、CSA の P1〜P9) から始まる棋譜、KI2 の「右・左・直・上・引・寄・打」、
+  CSA の 1 ファイルに複数の対局に対応しています。文字コードは UTF-8 か cp932 かを自動で判定します。
+- 同じ対局は既定ではすべて書きます (`--dedup-games` で 1 つだけ)。
+
+**手持ちの棋譜を教師にする** (`kifu_convert.py` → `psv_rescore.py --keep-result`)
 
 floodgate の棋譜やプロの棋譜など、手持ちの棋譜 (KIF / KIFU / KI2 / KI2U / CSA) を PSV に変換します。
 各局面に、その局面で指された手と、対局の勝敗 (手番側から見た値) が入ります。
 
 ```bat
 rem フォルダの中の棋譜をすべて (サブフォルダも) 変換する
-python C:\ShogiScripts\PsvTools\kifu_to_psv.py D:\kifu\floodgate -o games.psv --kifu-out games.jsonl --min-moves 30
+python C:\ShogiScripts\PsvTools\kifu_convert.py D:\kifu\floodgate --to psv kifujsonl -o work ^
+  --drop-scores --dedup-games --min-moves 30 --jobs 8
+rem → work\games.psv と work\games.jsonl
 
 rem 評価値を入れる (勝敗は棋譜のまま残す。同じ局面も対局ごとに残すので --no-dedup)
-python C:\ShogiScripts\PsvTools\psv_rescore.py games.psv --output games_scored.psv ^
+python C:\ShogiScripts\PsvTools\psv_rescore.py work\games.psv --output games_scored.psv ^
   --engine teacher\YaneuraOu.exe --option EvalDir=eval --option FV_SCALE=24 ^
   --depth 8 --workers 4 --no-dedup --keep-result --score-rescale 499:524 --priority below-normal
 ```
 
-- 棋譜にはふつう評価値がないので、`kifu_to_psv.py` は評価値を 0 にします。**そのままでは学習に使えない**ので、
+- `--drop-scores` で棋譜のコメントの評価値を読まずに、評価値 0 の PSV にします。**そのままでは学習に使えない**ので、
   `psv_rescore.py` で探索し直して評価値を入れます。`--keep-result` で対局の勝敗を残し、`--no-dedup` で同じ局面
   (序盤など) も対局ごとに残します (重複は、あとで `psv_shuffle.py --dedup` が勝敗の数ごとまとめます)。
-- 出力は対局の順に並ぶので、`psv_check.py --kifu games.jsonl`・`psv_drop_maxmoves.py`・`psv_split.py` もそのまま使えます
-  (`psv_rescore.py` の出力も、対局の順のままです)。
+- 出力は対局の順に並ぶので、`psv_check.py --kifu work\games.jsonl`・`psv_drop_maxmoves.py`・`psv_split.py` もそのまま使えます
+  (psv と JSONL を一緒に書くと、JSONL の各局面の `written` が psv に書いた局面と一致します。`psv_rescore.py` の出力も対局の順のままです)。
 - 勝敗は「まで77手で先手の勝ち」の行、終局の指し手 (投了・詰みなど)、CSA の `%TORYO` や floodgate の `'summary:` 行から決めます。
-  中断など勝敗の分からない対局は書きません (`--unknown-result draw` で引き分けとして書けます)。
-- 平手・駒落ち・局面図 (BOD、CSA の P1〜P9) から始まる棋譜、KI2 の「右・左・直・上・引・寄・打」、
-  CSA の 1 ファイルに複数の対局、KIF の変化 (本譜だけを読む) に対応しています。文字コードは UTF-8 か cp932 かを自動で判定します。
-- 同じ対局 (開始局面と指し手がすべて同じ) は 1 つだけ書きます (`--no-dedup-games` で全部)。
-  floodgate なら `--min-rate 3500` で、両者のレーティングが 3500 以上の対局だけにできます。
-- 棋譜のコメントの評価値 (floodgate の `'** 123`、ShogiGUI・将棋所の「評価値 123」) を使うときは `--score comment` にします。
-  評価値の向きを `--comment-view mover` (指した側から見た値。floodgate など) か `black` (先手から見た値) で指定します。
+  表記と盤面の勝敗が食い違う対局は、最後に数と例を表示します。中断など勝敗の分からない対局は書きません (`--unknown-result draw` で引き分けとして書けます)。
+- floodgate なら `--min-rate 3500` で、両者のレーティングが 3500 以上の対局だけにできます。
+  `--min-ply 16` のように付けると、16 手目より前の局面を psv / hcpe に書きません (pack は評価値なし、hcpe3 は候補手なしにします)。
+- 棋譜のコメントの評価値を使うときは `--drop-scores` を付けずに `--skip-no-score` を付けます (評価値のない局面を書きません)。
+  floodgate の `'** 123` (指した側から見た値) はいつも読みます。ShogiGUI・将棋所の「評価値 123」は `--comment-score black`
+  (先手から見た値) か `mover` (指した側から見た値) を付けたときだけ読みます。
   向きが逆だと、最後に「評価値の符号と勝敗の向きの一致」が 50% を下回るので分かります。ただし評価値の尺度がエンジンごとに違うので、
   学習には `psv_rescore.py` で入れ直した値を勧めます。
 
-**手持ちの棋譜を自己対局と同じように解析する** (`kifu_to_psv.py` → `yo_selfplay_psv.py --input-psv`)
+**手持ちの棋譜を自己対局と同じように解析する** (`kifu_convert.py` → `yo_selfplay_psv.py --input-psv`)
 
 `psv_rescore.py` は局面ごとに 1 回探索するだけですが、`yo_selfplay_psv.py --input-psv` は自己対局の代わりに棋譜の PSV を読み、
 自己対局と同じく「同じ置換表のまま終局側から逆順に解析」して評価値を入れます。枝分かれ局面 (`--output-branch`)・
@@ -908,7 +956,7 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py games.psv --output games_scored.p
 
 ```bat
 rem 棋譜を対局の順のまま PSV にする (評価値は 0)
-python C:\ShogiScripts\PsvTools\kifu_to_psv.py D:\kifu\floodgate -o games.psv
+python C:\ShogiScripts\PsvTools\kifu_convert.py D:\kifu\floodgate --to psv -o games.psv --drop-scores --jobs 8
 
 rem 棋譜の対局を解析する (--play-* は付けず、思考量は --analysis-* で指定する)
 python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --input-psv games.psv --output games_ana.psv ^
@@ -918,12 +966,12 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --input-psv games.psv --outpu
   --kifu-out games_ana.jsonl --priority below-normal
 ```
 
-- 入力は**未シャッフル**の PSV (`kifu_to_psv.py` の出力や `yo_selfplay_psv.py` の `--output`) にします。
+- 入力は**未シャッフル**の PSV (`kifu_convert.py` の出力や `yo_selfplay_psv.py` の `--output`) にします。
   局面のつながり (レコードの局面にその指し手を指すと次のレコードの局面になるか) で 1 局ずつに分けるので、
   シャッフルした PSV は使えません (始める前に調べて止めます)。複数のファイルやワイルドカード (`games*.psv`) も指定できます。
 - 書き出す局面は入力と同じで (局面・指し手・手数・勝敗は入力のまま)、評価値だけが解析の値になります。
   勝敗は棋譜の本当の勝敗です。
-- 入力の評価値は既定では使いません。`--score comment` で入れた評価値や、`psv_rescore.py` で入れた評価値も候補にするなら
+- 入力の評価値は既定では使いません。`kifu_convert.py` で棋譜のコメントから入れた評価値や、`psv_rescore.py` で入れた評価値も候補にするなら
   `--input-score play` (「対局時の評価値」として `--score-select` の候補に入ります。値はそのまま使い、`--score-rescale` の
   倍率は掛けません)。`--output-branch` の `--branch-max-score` は、本筋の 1 回目の解析の評価値で判定します。
 - **途中で止めても続きから再開できます。** 1 局ごとに `games_ana.psv.input-progress.json` に進み具合と出力ファイルの大きさを
@@ -934,30 +982,22 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --input-psv games.psv --outpu
 - 終局理由は PSV にないので推し量ります (詰み・千日手・負けた側の手番で終わった = 投了・勝った側の手番で終わった = 宣言勝ち、
   それ以外は unknown)。`.pack` の終局理由と JSONL の `reason` に使われます。
 
-**棋譜を ShogiGUI で見る** (`kifujsonl_to_kif.py`)
+**棋譜を ShogiGUI で見る** (`kifu_convert.py --to kif`)
 
 ```bat
-python C:\ShogiScripts\PsvTools\kifujsonl_to_kif.py teacher.jsonl -o kif
+python C:\ShogiScripts\PsvTools\kifu_convert.py teacher.jsonl --to kif -o kif
 rem → kif\game000000.kif, game000001.kif, ... ができる
 
-rem KI2 と CSA も一緒に書く
-python C:\ShogiScripts\PsvTools\kifujsonl_to_kif.py teacher.jsonl -o kif --format kif ki2 csa
+rem KI2 と CSA も一緒に書く。対局者名も付ける
+python C:\ShogiScripts\PsvTools\kifu_convert.py teacher.jsonl --to kif ki2 csa -o kif --black-name YaneuraOu --white-name YaneuraOu
 ```
 
-`--format` で形式を選びます (いくつか並べると、それぞれ書きます)。既定は `kif` です。
-
-| 形式 | 拡張子 | 文字コード | 中身 |
-|---|---|---|---|
-| `kif` | .kif | `--encoding` (既定 cp932 = Shift_JIS) | ShogiGUI 形式の KIF (移動元つき) |
-| `kifu` | .kifu | UTF-8 | KIF の UTF-8 版 |
-| `ki2` | .ki2 | `--encoding` (既定 cp932) | KI2 (移動元を書かず、必要なときだけ「右・左・直・上・引・寄・打」で区別)。cshogi が必要 |
-| `ki2u` | .ki2u | UTF-8 | KI2 の UTF-8 版 |
-| `csa` | .csa | `--encoding` (既定 cp932) | CSA V2.2。対局時の評価値は floodgate と同じ `'** 評価値`、消費時間は `T`、終局は `%TORYO` などと `'summary:` 行 |
-
-- cp932 (Shift_JIS) の KIF は、KIF を読むソフトの多くでそのまま開けます (以前の既定は UTF-8 でした。UTF-8 にするなら `--encoding utf-8` か `--format kifu`)。
-- どの形式も、`kifu_to_psv.py` で読み直すと指し手と勝敗が元の対局と同じになります。
-- `--game 12` のように局番号を指定すると、その局だけを変換します。
-- 各手に、対局時の評価値・解析値・PSV に採用した値がコメントとして入ります。
+- `--game 12` のように局番号を指定すると、その局だけを変換します (何回でも)。
+- 各手に、対局時の評価値・解析値・PSV に採用した値がコメント (「**対局」「**解析 k」「*採用 … PSV値」) として入ります。
+  CSA では対局時の評価値を floodgate と同じ `'** 評価値` にします。どれも読み直すと元の値に戻ります。
+- KIF / KI2 / CSA は既定で cp932 (Shift_JIS) です (UTF-8 にするなら `--encoding utf-8` か `--to kifu` / `ki2u`)。
+- 同じ局番号の対局が 2 つある JSONL (古い版で生成を再開した分) は、`game000012.kif` と `game000012_2.kif` に書き分けます。
+- `.pack` や hcpe3 の中身も、同じように `--to kif` で棋譜にして確かめられます。
 
 **評価関数の FV_SCALE を推定する** (`psv_fit_scale.py --current-fv-scale --target-scale`)
 
@@ -1009,7 +1049,7 @@ CPU が AVX2 に対応していない可能性があります。[4b](#4b-cshogi-
 上書きを防ぐためです。上書きしてよいときは `--force` を付けてください (`yo_selfplay_psv.py` の `--output` は常に追記です)。
 
 **Q. どの順番でスクリプトを使えばいい?**
-「対局の順に並んでいる」ことが必要なスクリプト (`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`psv_to_pack.py`) は、
+「対局の順に並んでいる」ことが必要なスクリプト (`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`kifu_convert.py` (psv の入力)) は、
 シャッフルや `qsearch_psv` の**前**に使います。
 順番は **生成 → 検査 → 最大手数の除去 (→ 分割) → (qsearch_psv) → 重複の統計 → (検証用は学習用の局面の除去) → シャッフル** です。
 

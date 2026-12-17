@@ -956,7 +956,7 @@ class Worker:
             out.pairs.append((int(r["score"]), raw))  # 静的評価との比較は換算前の値で
         result = 0
         if cfg.keep_result:
-            result = int(r["result"])  # 入力の勝敗のまま (kifu_to_psv.py で変換した対局など)
+            result = int(r["result"])  # 入力の勝敗のまま (kifu_convert.py で変換した対局など)
         elif cfg.result_scale is not None:
             # 局面と --seed だけで決まる乱数 (--workers の数や再開によらず同じ勝敗になる)
             key = hashlib.blake2b(sfen_bytes + cfg.seed.to_bytes(8, "little", signed=True), digest_size=8)
@@ -1265,7 +1265,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="探索の評価値を、勝率の係数 S の尺度から S2 の尺度に換算して書き出す (評価値 × S2 / S。"
                         "詰みと優等局面 / 劣等局面の値はそのまま)。yo_selfplay_psv.py の --score-rescale と同じ値にする")
     o.add_argument("--keep-result", action="store_true",
-                   help="game_result を入力のまま書く (kifu_to_psv.py で変換した対局の PSV など、本当の勝敗が入った入力用。"
+                   help="game_result を入力のまま書く (kifu_convert.py で変換した対局の PSV など、本当の勝敗が入った入力用。"
                         "同じ局面の勝敗を全部残すには --no-dedup も付ける)")
     o.add_argument("--result-scale", type=float, default=None, metavar="S",
                    help="game_result を、勝率 1 / (1 + exp(-評価値 / S)) で引いた勝ち (1) / 負け (-1) にする "
