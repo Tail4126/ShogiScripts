@@ -53,7 +53,7 @@ Windows のコマンドプロンプトだけで回せるようにしています
 
 | スクリプト | 何をするか | cshogi |
 |---|---|---|
-| `yo_selfplay_psv.py` | やねうら王の自己対局 + 逆順解析で教師データ (PSV) を作る。棋譜 (JSONL)・.pack も同時に出せる | あると約 50 倍速い |
+| `yo_selfplay_psv.py` | やねうら王の自己対局 + 逆順解析で教師データ (PSV) を作る。棋譜 (JSONL)・.pack も同時に出せる。`--input-psv` で、自己対局の代わりに手持ちの棋譜 (未シャッフルの PSV) を解析する | あると約 50 倍速い (`--input-psv` では必要) |
 | `psv_check.py` | PSV (と棋譜 JSONL) が正常か調べ、何局分あるか数える。`--fix` で壊れた対局を取り除いたファイルを作る | 局面の検査に必要 |
 | `psv_drop_maxmoves.py` | 最大手数で引き分けになった対局を取り除く (千日手は残す) | 不要 |
 | `psv_split.py` | 対局の切れ目で学習用と検証用に分ける (または K 個に分ける) | 不要 |
@@ -62,7 +62,7 @@ Windows のコマンドプロンプトだけで回せるようにしています
 | `psv_fit_scale.py` | 評価値と勝敗から、勝率の係数 S を推定する (BulletOu の `wrm_target_scaling` などに使う)。FV_SCALE の分からない評価関数の FV_SCALE の推定、信頼区間、グラフも | 不要 (グラフは matplotlib) |
 | `psv_dup_stats.py` | 同じ局面がいくつあるか数え、多い順の一覧 (TSV) や開始局面ファイルを作る | 必要 |
 | `psv_to_pack.py` | シャッフル前の PSV から、対局単位の棋譜 `.pack` を作る (BulletOu の progress-train 用) | 必要 |
-| `psv_rescore.py` | やねうら王の探索木サンプリング (`ENABLE_SEARCH_TREE_SAMPLING`) の PSV を解析し、重複を除いて探索し直し、評価値と最善手を入れて書き出す。止めても続きから再開できる | 必要 |
+| `psv_rescore.py` | やねうら王の探索木サンプリング (`ENABLE_SEARCH_TREE_SAMPLING`) の PSV を解析し、重複を除いて探索し直し、評価値と最善手を入れて書き出す。探索し直す探索の木の局面も集められる。止めても続きから再開できる | 必要 |
 | `kifujsonl_to_kif.py` | 生成時の棋譜 (JSONL) を KIF / KIFU / KI2 / KI2U / CSA に変換する (既定は ShogiGUI 形式の KIF、Shift_JIS) | KI2 だけ必要 |
 | `kifu_to_psv.py` | 手持ちの棋譜 (KIF / KIFU / KI2 / KI2U / CSA。floodgate の棋譜など) を PSV に変換する。評価値はあとで `psv_rescore.py --keep-result` で入れる | 必要 |
 | `selfplay_match.py` | USI エンジンどうしを対局させ、勝率・Elo・SPRT を出す。棋譜は CSA で保存 | 必要 |
@@ -794,6 +794,28 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py D:\work\tree.w*.psv --output tree
 - 64 局面ごとにエンジンの置換表を消してから探索するので、`--workers` の数や途中で止めたかどうかによらず、同じ入力と設定なら同じ結果になります
   (`--no-isready-each-chunk` で消さないようにすると少し速くなりますが、結果が少し揺れます)。
 
+**探索し直す探索の木の局面も集める** (`psv_rescore.py` に `--option SearchTreeSampleFile=...`)
+
+探索し直すエンジンも `ENABLE_SEARCH_TREE_SAMPLING` 付きなら、その探索の木の局面を集めて、次の回の入力にできます
+(自己対局 → 探索木 → 探索し直し → その探索木 → …)。指定は `yo_selfplay_psv.py` と同じです。
+
+```bat
+python C:\ShogiScripts\PsvTools\psv_rescore.py D:\work\tree.w*.psv --output tree_rescored.psv ^
+  --engine sampling\YaneuraOu.exe --option EvalDir=eval --option FV_SCALE=24 ^
+  --depth 8 --workers 4 --max-static 3000 --score-rescale 499:524 --result-scale 524 ^
+  --option SearchTreeSampleFile=D:\work\tree2.psv --option SearchTreeSampleMode=DepthLeaf ^
+  --option SearchTreeSampleRate=1 --option SearchTreeSampleMaxStatic=3000
+```
+
+- 書き出すのは `tree2.psv` の **1 つのファイル**です (`yo_selfplay_psv.py` のようなエンジンごとのファイルにはなりません)。
+  エンジンはそれぞれ一時ファイル (`tree2.psv.w00.tmp` など) に書き、`psv_rescore.py` が探索結果と同じく 64 局面ずつ順に
+  `tree2.psv` へ移します。局面の並びは `--workers` の数によらず同じです。一時ファイルは終わると消えます。
+- 止めて再開すると、`tree2.psv` を前回書き終えた位置まで切り詰めてから続けるので、同じ局面の分が二重に入りません。
+  `--force` で最初からやり直すと、前回この出力の探索で `tree2.psv` に書いた分を消してからやり直します
+  (それより前から `tree2.psv` にあった局面は残ります)。
+- `SearchTreeSampleMode=DepthLeaf` は `--depth` の探索でしか書き出しません。`tree2.psv` は入力 (`tree.w*.psv`) や `--output` と
+  別の名前にしてください。
+
 **3. 学習に混ぜる**
 
 - `--result-scale` を付けなかったときは、出力の**勝敗はすべて 0 (引き分け)** です。学習では勝敗の項を使わない設定にするか、自己対局の教師と混ぜる割合に気をつけてください。
@@ -877,6 +899,40 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py games.psv --output games_scored.p
   評価値の向きを `--comment-view mover` (指した側から見た値。floodgate など) か `black` (先手から見た値) で指定します。
   向きが逆だと、最後に「評価値の符号と勝敗の向きの一致」が 50% を下回るので分かります。ただし評価値の尺度がエンジンごとに違うので、
   学習には `psv_rescore.py` で入れ直した値を勧めます。
+
+**手持ちの棋譜を自己対局と同じように解析する** (`kifu_to_psv.py` → `yo_selfplay_psv.py --input-psv`)
+
+`psv_rescore.py` は局面ごとに 1 回探索するだけですが、`yo_selfplay_psv.py --input-psv` は自己対局の代わりに棋譜の PSV を読み、
+自己対局と同じく「同じ置換表のまま終局側から逆順に解析」して評価値を入れます。枝分かれ局面 (`--output-branch`)・
+別の最善手の局面 (`--output-better`)・探索木の局面 (tree.psv)・`.pack`・棋譜 (JSONL) も、自己対局と同じように出せます。
+
+```bat
+rem 棋譜を対局の順のまま PSV にする (評価値は 0)
+python C:\ShogiScripts\PsvTools\kifu_to_psv.py D:\kifu\floodgate -o games.psv
+
+rem 棋譜の対局を解析する (--play-* は付けず、思考量は --analysis-* で指定する)
+python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --input-psv games.psv --output games_ana.psv ^
+  --engine teacher\YaneuraOu.exe --option EvalDir=eval --option FV_SCALE=24 --option USI_Hash=64 ^
+  --threads 1 --workers 8 --analysis-depth 8 --analysis-passes 2 --score-select mean-analysis ^
+  --score-rescale 499:524 --output-branch games_branch.psv --branch-result-scale 524 ^
+  --kifu-out games_ana.jsonl --priority below-normal
+```
+
+- 入力は**未シャッフル**の PSV (`kifu_to_psv.py` の出力や `yo_selfplay_psv.py` の `--output`) にします。
+  局面のつながり (レコードの局面にその指し手を指すと次のレコードの局面になるか) で 1 局ずつに分けるので、
+  シャッフルした PSV は使えません (始める前に調べて止めます)。複数のファイルやワイルドカード (`games*.psv`) も指定できます。
+- 書き出す局面は入力と同じで (局面・指し手・手数・勝敗は入力のまま)、評価値だけが解析の値になります。
+  勝敗は棋譜の本当の勝敗です。
+- 入力の評価値は既定では使いません。`--score comment` で入れた評価値や、`psv_rescore.py` で入れた評価値も候補にするなら
+  `--input-score play` (「対局時の評価値」として `--score-select` の候補に入ります。値はそのまま使い、`--score-rescale` の
+  倍率は掛けません)。`--output-branch` の `--branch-max-score` は、本筋の 1 回目の解析の評価値で判定します。
+- **途中で止めても続きから再開できます。** 1 局ごとに `games_ana.psv.input-progress.json` に進み具合と出力ファイルの大きさを
+  保存し、同じコマンドでもう一度実行すると、途中まで書いた対局を消してから続きを解析します。`--games 10000` のように
+  付けると、1 回の実行で解析する対局数を区切れます。進み具合のファイルがないのに出力ファイルに中身があると、
+  同じ入力を 2 度解析しないよう止めます (追記してよければ `--input-append`)。
+- workers の対局は終わった順に書くので、出力の対局の順は入力と同じとは限りません。`--kifu-out` の `game` は入力の中の対局番号です。
+- 終局理由は PSV にないので推し量ります (詰み・千日手・負けた側の手番で終わった = 投了・勝った側の手番で終わった = 宣言勝ち、
+  それ以外は unknown)。`.pack` の終局理由と JSONL の `reason` に使われます。
 
 **棋譜を ShogiGUI で見る** (`kifujsonl_to_kif.py`)
 

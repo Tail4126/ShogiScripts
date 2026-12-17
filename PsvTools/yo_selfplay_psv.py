@@ -32,6 +32,34 @@
    PSV は局面単位なのでシャッフルすると対局の区切りがわからなくなるが、.pack は 1 局ずつ
    「開始局面 + (指し手, 評価値) の列 + 終局マーカー」を持つ。形式は下の「.pack」の節を参照。
 
+棋譜 PSV の解析 (--input-psv)
+-----------------------------
+対局の代わりに、kifu_to_psv.py などで作った未シャッフルの PSV (1 局の局面が手数の順に並んだもの。
+yo_selfplay_psv.py の --output も同じ) の対局を、上の 2〜6 と同じように解析して書き出す。
+    yo_selfplay_psv.py --input-psv games.psv --output games_ana.psv --engine ... --analysis-depth 8
+      [--output-branch branch.psv --output-better better.psv --option SearchTreeSampleFile=tree.psv ...]
+- 対局の分け方: レコードの局面にその指し手を指した局面が次のレコードの局面と同じで、gamePly が 1 増えていれば
+  同じ対局、そうでなければ次の対局。開始局面は対局の最初のレコードの局面 (平手の初期局面なら startpos)。
+  シャッフルした PSV は 1 局 1 局面ばかりになるので、始める前に先頭を調べて止める。
+  kifu_to_psv.py --score comment のように途中の局面が抜けた PSV では、抜けたところで別の対局に分かれる。
+- 勝敗は PSV の game_result (本当の勝敗) を使う。終局理由は PSV にないので、最後の局面から推し量る
+  (詰み / 千日手 / 負けた側の手番で終わった = resign / 勝った側の手番で終わった = declaration / それ以外 unknown)。
+- 書き出すのは入力にある局面だけ (kifu_to_psv.py が書かない最後の局面 (投了した側の手番の局面) は解析しない)。
+  sfen・指し手・gamePly・勝敗は入力のままで、評価値だけが解析の値になる。
+- 入力の評価値 (--input-score): ignore (既定) は使わない。play は「対局時の評価値」として --score-select の
+  候補に入れる (値はそのまま。--score-rescale の倍率は掛けない。1 局の評価値がすべて 0 なら使わない)。
+- --play-* は指定せず、思考量は --analysis-* で指定する (--analysis-passes は 1 以上)。
+  --output-branch の --branch-max-score は、対局時の評価値の代わりに本筋の 1 回目の解析の評価値で判定する。
+- 再開: 1 局ごとに「出力.input-progress.json」に、終わった対局と各出力ファイル (--output / --output-branch /
+  --output-better / --pack-out / --kifu-out) の大きさを保存する。同じコマンドでもう一度実行すると、出力ファイルを
+  その大きさまで切り詰めて (途中まで書いた対局を消して) から、終わっていない対局だけを解析する。
+  入力ファイル (名前と大きさ) が前回と違えば止める。探索木の局面 (tree.w*.psv) はエンジンが直接書くので
+  切り詰めない (止めたときに解析中だった対局の分が、再開後にもう一度書かれることがある)。
+  進み具合のファイルがないのに出力ファイルに中身があるときは、同じ入力を 2 度解析しないよう止める
+  (追記してよければ --input-append)。--games N でこの実行で解析する対局数を区切れる。
+- workers の対局は終わった順に書くので、出力の対局の順は入力と同じとは限らない (--kifu-out の "game" は入力の中の
+  対局番号 (0 から))。
+
 出力形式 (tatara の ``crates/shogi-format`` の PackedSfenValue と同じ並び)
     bytes  0-31  PackedSfen (やねうら王の sfen_pack 互換)
     bytes 32-33  score       i16 LE  手番側視点
@@ -85,6 +113,8 @@ from __future__ import annotations
 
 import argparse
 import collections
+import glob
+import itertools
 import json
 import logging
 import math
@@ -140,9 +170,13 @@ class EngineTimeout(EngineError):
 
 @dataclass(frozen=True, slots=True)
 class Score:
-    """USI の info から読んだ評価値 (手番側視点)。"""
+    """USI の info から読んだ評価値 (手番側視点)。
 
-    kind: Literal["cp", "mate"]
+    kind "psv" は入力 PSV の評価値 (--input-psv --input-score play)。raw は PSV の score 欄の整数で、
+    もう PSV に書く単位・尺度になっているので、to_value はそのまま返し、--score-rescale の倍率も掛けない。
+    """
+
+    kind: Literal["cp", "mate", "psv"]
     raw: str  # "123" / "-5" / "-0" / "+" など USI の表記そのまま
     bound: str | None = None  # "lowerbound" / "upperbound" / None
 
@@ -155,6 +189,8 @@ class Score:
         |Value| = ceil(|cp| * PawnValue / 100)。以前の切り捨て (|cp| * 90 // 100) は
         8 割以上の局面で元の値より 1 小さくなっていた (例: Value 10283 → cp 11425 → 10282)。
         """
+        if self.kind == "psv":
+            return int(self.raw)
         if self.kind == "mate":
             negative = self.raw.startswith("-")
             digits = self.raw.lstrip("+-")
@@ -1650,6 +1686,188 @@ def clock_go_args(clock: tuple[str, int, int], remain: list[int], turn: int) -> 
     return f"btime {b} wtime {w} binc {extra} winc {extra}", remain[turn]
 
 
+# ---------------------------------------------------------------------------
+# 入力 PSV の対局 (--input-psv)
+# ---------------------------------------------------------------------------
+# kifu_to_psv.py などで作った未シャッフルの PSV は、1 局の局面が手数の順に並んでいる。
+# レコードの局面にそのレコードの指し手を指した局面が次のレコードの局面と同じで、gamePly が 1 増えていれば
+# 同じ対局、そうでなければ次の対局とみなして 1 局ずつ切り出し、対局の代わりにする。
+
+
+@dataclass(slots=True)
+class InputGame:
+    """入力 PSV から切り出した 1 局。"""
+
+    no: int  # 入力の中の対局番号 (0 から。--kifu-out の "game" にも使う)
+    start: int  # 最初のレコードの通し番号 (入力ファイルをすべて続けたときの位置)
+    base: str  # 最初のレコードの局面 ("startpos" または "sfen ...")
+    moves: list[str] = field(default_factory=list)  # 各レコードの指し手 (最後のレコードに指し手がなければ 1 つ少ない)
+    scores: list[int] = field(default_factory=list)  # 各レコードの score 欄
+    winner: int | None = None
+    reason: str = "unknown"
+
+    @property
+    def end(self) -> int:
+        return self.start + len(self.scores)
+
+
+class PsvGameReader:
+    """未シャッフルの PSV を先頭から順に読み、1 局ずつ InputGame を返す (全体をメモリに読まない)。
+
+    start_record / start_game: 途中から読むときの開始位置 (対局の先頭のレコードであること) と、その対局の番号。
+    """
+
+    CHUNK = 1 << 16  # 1 回に読むレコード数
+
+    def __init__(self, paths: list[Path], start_record: int = 0, start_game: int = 0) -> None:
+        self.paths = paths
+        self.counts = [p.stat().st_size // PSV_STRUCT.size for p in paths]
+        self.total = sum(self.counts)
+        self.start_record = start_record
+        self.next_no = start_game
+        self.games = 0  # 切り出した対局の数 (この実行で読んだ分)
+        self.records = 0  # 読んだレコードの数 (この実行で読んだ分)
+        self.splits = 0  # gamePly は続いているのに局面がつながらなかったので、別の対局にした数
+        self.illegal = 0  # 指し手が非合法・読めなかったので、そのレコードで対局を打ち切った数
+        self.result_mismatch = 0  # 勝敗の欄が同じ対局の前のレコードと食い違ったレコードの数
+        self._it = self._games()
+
+    def __iter__(self) -> "PsvGameReader":
+        return self
+
+    def __next__(self) -> InputGame:
+        return next(self._it)
+
+    def _records(self):
+        """(通し番号, PackedSfen, score, move, gamePly, game_result) を start_record から順に返す。"""
+        index = 0
+        for path, n in zip(self.paths, self.counts):
+            if index + n <= self.start_record:
+                index += n
+                continue
+            skip = max(0, self.start_record - index)
+            with open(path, "rb") as f:
+                f.seek(skip * PSV_STRUCT.size)
+                left = n - skip
+                index += skip
+                while left > 0:
+                    cnt = min(self.CHUNK, left)
+                    buf = f.read(cnt * PSV_STRUCT.size)
+                    cnt = len(buf) // PSV_STRUCT.size  # 読んでいる間にファイルが短くなったとき
+                    if cnt == 0:
+                        break
+                    for sf, score, move, ply, result, _ in PSV_STRUCT.iter_unpack(buf[:cnt * PSV_STRUCT.size]):
+                        yield index, sf, score, move, ply, result
+                        index += 1
+                    left -= cnt
+
+    def _games(self):
+        board = cshogi.Board()
+        buf = np.zeros(32, dtype=np.uint8)
+        cur: InputGame | None = None
+        moved = False  # cur の最後のレコードの指し手を board に指してあるか
+        last_ply = 0
+        for index, sf, score, move, ply, result in self._records():
+            self.records += 1
+            if cur is not None:
+                cont = False
+                if moved and ply == last_ply + 1:
+                    board.to_psfen(buf)
+                    cont = buf.tobytes() == sf
+                    if not cont:
+                        self.splits += 1
+                if not cont:
+                    yield self._finish(cur, board, moved)
+                    cur = None
+            if cur is None:
+                board.set_psfen(np.frombuffer(sf, dtype=np.uint8))
+                parts = board.sfen().split()
+                parts[3] = str(max(1, ply))  # PackedSfen には手数がないので、gamePly を局面の手数にする
+                sfen = " ".join(parts)
+                board.set_sfen(sfen)
+                cur = InputGame(no=self.next_no, start=index, base="startpos" if sfen == START_SFEN else "sfen " + sfen)
+                self.next_no += 1
+                turn = board.turn
+                cur.winner = None if result == 0 else (turn if result > 0 else 1 - turn)
+            elif (0 if cur.winner is None else (1 if cur.winner == board.turn else -1)) != result:
+                self.result_mismatch += 1
+            cur.scores.append(score)
+            moved = illegal = False
+            if move:
+                usi = cshogi.move_to_usi(board.move_from_move16(move16_to_cshogi(move)))
+                m = cshogi_legal_usi(board, usi)
+                if m:
+                    board.push(m)
+                    cur.moves.append(usi)
+                    moved = True
+                    last_ply = ply
+                else:
+                    self.illegal += 1
+                    illegal = True
+            if not moved:  # 指し手のないレコード (投了・宣言勝ちの局面など) か、非合法手: この対局はここまで
+                yield self._finish(cur, board, False, illegal)
+                cur = None
+        if cur is not None:
+            yield self._finish(cur, board, moved)
+
+    def _finish(self, game: InputGame, board, moved: bool, illegal: bool = False) -> InputGame:
+        """終局理由を決める。board は、moved なら最後の手を指した後の局面、そうでなければ最後のレコードの局面。
+
+        PSV には終局理由がないので、勝敗と最後の局面から推し量る (.pack の終局理由と --kifu-out の "reason" に使う)。
+        """
+        self.games += 1
+        if illegal:
+            game.reason = "unknown"
+        elif moved and board.is_game_over():
+            game.reason = "mate"
+        elif game.winner is None:
+            # 最後の手で同じ局面が現れていれば千日手 (最大手数・持将棋などは分からない)
+            game.reason = "repetition" if moved and board.is_draw() == cshogi.REPETITION_DRAW else "unknown"
+        elif game.winner != board.turn:
+            game.reason = "resign"  # 負けた側の手番で終わっている
+        else:
+            game.reason = "declaration"  # 勝った側の手番で終わっている (入玉宣言勝ちとみなす)
+        return game
+
+
+def score_from_psv(v: int) -> Score:
+    """入力 PSV の score 欄を Score にする (--input-score play)。詰みの範囲の値は詰みの手数に戻す。"""
+    if abs(v) >= VALUE_MATE_IN_MAX_PLY:
+        return Score("mate", f"{'-' if v < 0 else '+'}{VALUE_MATE - abs(v)}")
+    return Score("psv", str(v))
+
+
+def input_game(engines: Engines, spec: InputGame, cfg: argparse.Namespace) -> Game:
+    """入力 PSV の 1 局を、対局を終えた Game と同じ形にする (解析・枝分かれなどは対局と同じ関数を使う)。
+
+    --input-score play なら、PSV の評価値を対局時の評価値 (rec.play) にする。ただし 1 局の評価値が
+    すべて 0 (kifu_to_psv.py の --score zero) なら評価値がないものとして使わない。
+    """
+    board = make_board(spec.base, cfg.board_impl)
+    game = Game(base=spec.base, start_ply=board.ply)
+    use_score = cfg.input_score == "play" and any(spec.scores)
+    for e in unique_engines(engines):
+        e.new_game(cfg.isready_each_game)
+    for i, score in enumerate(spec.scores):
+        rec = make_record(board, i)
+        rec.play_by = game.seat[board.turn]
+        if use_score:
+            rec.play = score_from_psv(score)
+        if i < len(spec.moves):
+            usi = spec.moves[i]
+            mv16 = board.push_usi(usi)
+            if mv16 is None:
+                raise ValueError(f"入力 PSV の対局 {spec.no} の指し手が非合法です: {usi} (局面 {board.sfen()})")
+            rec.move_usi = usi
+            rec.move16 = mv16
+            game.moves.append(usi)
+        else:  # 指し手のない最後の局面 (自己対局の投了・宣言勝ちの局面と同じ書き方にする)
+            rec.move_usi = {"resign": "resign", "declaration": "win"}.get(spec.reason, "")
+        game.records.append(rec)
+    game.result = GameResult(spec.winner, spec.reason)
+    return game
+
+
 def analyze_game(engines: Engines, game: Game, go_args: str, use_book: bool, passes: int,
                  order: str = "alternate", by: str = "mover") -> None:
     """対局で使った置換表を残したまま (isready を送らずに)、棋譜を passes 回解析する。
@@ -1709,7 +1927,8 @@ def branch_game(engines: Engines, game: Game, cfg: argparse.Namespace, rng: rand
         最善手から --branch-diff 以内で、本筋で指した手以外を候補にする
       - --branch-king-cross: バケットを変える玉の手 (指した後のバケットが --branch-buckets に入るもの) が
         ある局面。その玉の手と本筋の手を searchmoves で読み、その中の最善から --branch-diff 以内の玉の手を候補にする
-    本筋の対局時の評価値の絶対値が --branch-max-score を超える局面 (勝負が決まった局面) は親にしない。
+    本筋の対局時の評価値 (--input-psv では 1 回目の解析の評価値) の絶対値が --branch-max-score を超える局面
+    (勝負が決まった局面) は親にしない。
     親は 1 局あたり --branch-max-per-game 局面までランダムに選び、1 局面あたり --branch-per-position 手まで
     (玉の手を優先して) 選ぶ。指した後の局面は本筋と同じ思考量 (--analysis-*) で解析する。
     """
@@ -1725,9 +1944,11 @@ def branch_game(engines: Engines, game: Game, cfg: argparse.Namespace, rng: rand
     parents: list[tuple[PlyRecord, str, bool, list[str]]] = []  # (親, 親の sfen, MultiPV で枝を探すか, 玉の手)
     for i in range(len(game.moves) + 1):
         rec = by_index.get(i)
+        # 親の評価値: 対局時の評価値。--input-psv では対局していないので、本筋の 1 回目の解析の評価値
+        ref_sc = rec and (rec.play if not cfg.input_psv else (rec.analyses[0] if rec.analyses else None))
         if (rec is not None and rec.move16 and rec.bucket >= 0 and rec.game_ply + 1 >= cfg.min_ply
-                and rec.play is not None and rec.play.kind == "cp" and not is_superior(rec.play)
-                and (cfg.branch_max_score <= 0 or abs(int(rec.play.raw)) <= cfg.branch_max_score)):
+                and ref_sc is not None and ref_sc.kind == "cp" and not is_superior(ref_sc)
+                and (cfg.branch_max_score <= 0 or abs(int(ref_sc.raw)) <= cfg.branch_max_score)):
             rare = transpose_bucket(rec.bucket) in targets
             kmoves: list[str] = []
             if cfg.branch_king_cross:
@@ -1940,6 +2161,8 @@ def is_superior(sc: Score | None) -> bool:
     非詰みの評価値は 31753 を超えないので、内部値に戻して 31753 以上 (|cp| >= 35281) をこの値とみなす。
     --score-unit cp でも判定は同じ (cp のまま書くときの値は従来どおり ±32767 に丸められる)。
     """
+    if sc is not None and sc.kind == "psv":
+        return abs(int(sc.raw)) == VALUE_SUPERIOR
     return (sc is not None and sc.kind == "cp"
             and (abs(int(sc.raw)) * PAWN_VALUE + 99) // 100 >= VALUE_SUPERIOR)
 
@@ -1948,7 +2171,7 @@ def score_value(sc: Score, unit: Literal["internal", "cp"], factor: float = 1.0)
     """評価値を PSV に書く整数にする。factor は --score-rescale の倍率 (S' / S) で、
     詰みと優等局面 / 劣等局面の値 (is_superior) には掛けない。"""
     v = sc.to_value(unit)
-    if sc.kind == "mate" or factor == 1.0 or is_superior(sc):
+    if sc.kind in ("mate", "psv") or factor == 1.0 or is_superior(sc):
         return v
     lim = VALUE_MATE_IN_MAX_PLY - 1  # 拡大しても詰みスコアと取り違えないよう、詰みの範囲には入れない
     return max(-lim, min(lim, round(v * factor)))
@@ -2049,7 +2272,9 @@ def game_to_psv(game: Game, cfg: argparse.Namespace) -> tuple[list[bytes], list[
         detail = {
             "ply": rec.game_ply,
             "move": rec.move_usi,
-            "play": str(rec.play) if rec.play else None,
+            # 入力 PSV の評価値 (--input-score play) は USI の表記ではないので "play" には書かず "input_score" に書く
+            # (kifujsonl_to_kif.py などは "play" を "cp 123" / "mate 5" の形として読むため)
+            "play": str(rec.play) if rec.play and rec.play.kind != "psv" else None,
             "analyses": [str(sc) if sc else None for sc in rec.analyses],
             "score": chosen[0] if chosen else None,
             "from": chosen[1] if chosen else None,
@@ -2060,6 +2285,8 @@ def game_to_psv(game: Game, cfg: argparse.Namespace) -> tuple[list[bytes], list[
             names = ("black", "white")
             detail["play_by"] = names[rec.play_by]
             detail["analyses_by"] = [names[b] for b in rec.analysis_by]
+        if rec.play is not None and rec.play.kind == "psv":
+            detail["input_score"] = int(rec.play.raw)
         details.append(detail)
         if chosen is None or chosen[0] is None:
             continue
@@ -2267,6 +2494,11 @@ def betters_to_psv(betters: list[BetterRecord], cfg: argparse.Namespace,
 # ---------------------------------------------------------------------------
 
 
+def input_progress_path(output: Path) -> Path:
+    """--input-psv の進み具合のファイル (出力 PSV と同じフォルダ)。"""
+    return output.with_name(output.name + ".input-progress.json")
+
+
 def repair_psv(path: Path) -> None:
     """前回の実行が書き込みの途中で止まり、末尾が 40 バイトの倍数でなければ切り詰める。
 
@@ -2459,10 +2691,14 @@ class Shared:
         self.in_flight = 0  # いま指している対局の数 (予想完了時刻で「半分終わった」とみなす)
         self.stop = threading.Event()
         self.failed = False  # エラーで止まったか (終了コードに使う)
+        self.input_mode = bool(cfg.input_psv)
+        if self.input_mode:
+            self._init_input()  # 出力ファイルを前回の進み具合の保存時の大きさに戻すので、開く前に行う
         repair_psv(cfg.output)
         if cfg.kifu_out:
             repair_jsonl(cfg.kifu_out)
-            trim_orphan_game(cfg.output, cfg.kifu_out)
+            if not self.input_mode:  # --input-psv では進み具合のファイルで正確に切り詰めてある
+                trim_orphan_game(cfg.output, cfg.kifu_out)
         self.existing_records = cfg.output.stat().st_size // PSV_STRUCT.size if cfg.output.exists() else 0
         self.out = open(cfg.output, "ab")
         # 枝分かれ局面 (--output-branch)。本筋とは別のファイルに書く (test 用に分ける PSV に混ざらないように)
@@ -2501,6 +2737,148 @@ class Shared:
         self.io_log = open(cfg.engine_log, "a", encoding="utf-8") if cfg.engine_log else None
         self.t0 = time.monotonic()
 
+    # --- --input-psv ---------------------------------------------------------------
+
+    def output_paths(self) -> dict[str, Path]:
+        """進み具合のファイルに大きさを記録する出力ファイル。"""
+        cfg = self.cfg
+        paths = {"output": cfg.output, "branch": cfg.output_branch, "better": cfg.output_better,
+                 "pack": cfg.pack_out, "kifu": cfg.kifu_out}
+        return {k: v for k, v in paths.items() if v is not None}
+
+    def _init_input(self) -> None:
+        """前回の進み具合を読み、出力ファイルを前回の保存時の大きさまで切り詰めて (途中まで書いた対局を消して)、
+        入力の続きの位置から読む準備をする。"""
+        cfg = self.cfg
+        self.progress_file = input_progress_path(cfg.output)
+        self.input_files = [{"name": p.name, "size": p.stat().st_size} for p in cfg.input_psv]
+        start_record = start_game = 0
+        done: dict[int, int] = {}
+        self.input_prev = (0, 0)  # 前回までに書き出した (対局数, 局面数)
+        if self.progress_file.exists():
+            try:
+                st = json.loads(self.progress_file.read_text(encoding="utf-8"))
+                saved_inputs = st["inputs"]
+                sizes = st["sizes"]
+                start_record, start_game = int(st["offset"]), int(st["done_below"])
+                done = {int(k): int(v) for k, v in st["done"].items()}
+                self.input_prev = (int(st.get("games_done", 0)), int(st.get("positions", 0)))
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                raise SystemExit(f"進み具合のファイル {self.progress_file} を読めません: {e}") from None
+            if saved_inputs != self.input_files:
+                raise SystemExit(
+                    f"入力 PSV が前回 ({self.progress_file}) と違います。前回: "
+                    + ", ".join(f"{d['name']} ({d['size']:,} バイト)" for d in saved_inputs)
+                    + "。同じ入力で続けるか、別の --output に出力してください")
+            for key, path in self.output_paths().items():
+                have = path.stat().st_size if path.exists() else 0
+                if key not in sizes:
+                    if have:
+                        log.warning("%s は前回の進み具合に記録がありません (前回は出力していないファイル)。"
+                                    "そのまま追記します", path)
+                    continue
+                want = int(sizes[key])
+                if have < want:
+                    raise SystemExit(f"{path} が前回の進み具合の保存時 ({want:,} バイト) より短くなっています "
+                                     f"({have:,} バイト)。出力を動かしたり消したりしていないか確かめてください")
+                if have > want:
+                    log.warning("%s の末尾 %d バイトは、前回の終わりに途中まで書いた対局の分なので切り詰めます",
+                                path, have - want)
+                    with open(path, "r+b") as f:
+                        f.truncate(want)
+            log.info("%s から続けます: 対局 %d まで終わっています (入力の %d 局面目から読みます。"
+                     "それより後で終わっている対局 %d)", self.progress_file, start_game, start_record, len(done))
+        else:
+            nonempty = [str(p) for p in self.output_paths().values() if p.exists() and p.stat().st_size]
+            if nonempty and not cfg.input_append:
+                raise SystemExit(
+                    f"出力ファイル {', '.join(nonempty)} はすでに中身がありますが、進み具合のファイル {self.progress_file} "
+                    "がありません。同じ入力を 2 度解析して重ならないよう止めます。追記してよければ --input-append を"
+                    "付けてください")
+        self.reader = PsvGameReader(cfg.input_psv, start_record, start_game)
+        self.input_done_below = start_game  # この番号より前の対局はすべて終わっている
+        self.input_offset = start_record  # 対局 input_done_below の最初のレコードの位置
+        self.input_done = done  # input_done_below より後で終わった対局 → その対局の次のレコードの位置
+        self.input_inflight: dict[int, InputGame] = {}
+        self.input_retry: collections.deque[InputGame] = collections.deque()
+        self.input_records_start = start_record
+        self.input_records_done = start_record  # 終わった対局のレコード数 (前回までの分を含む)
+        self.input_skipped_records = 0  # 前回終わっていたので飛ばした対局のレコード数 (この実行で)
+
+    def take_input(self) -> InputGame | None:
+        """入力 PSV の次の対局を払い出す (やり直す対局があればそれを先に)。"""
+        with self.lock:
+            if self.stop.is_set() or self.remaining <= 0:
+                return None
+            if self.input_retry:
+                spec = self.input_retry.popleft()
+            else:
+                while True:
+                    spec = next(self.reader, None)
+                    if spec is None:
+                        return None
+                    if spec.no not in self.input_done:
+                        break
+                    self.input_records_done += len(spec.scores)  # 前回終わった対局
+                    self.input_skipped_records += len(spec.scores)
+                rd = self.reader
+                if rd.games >= 200 and rd.records < 2 * rd.games:
+                    log.error("入力 PSV の 1 局あたりの局面数が %.2f しかありません。シャッフルした PSV では対局の"
+                              "区切りがわからないので、kifu_to_psv.py などで作った未シャッフルの PSV を指定してください",
+                              rd.records / rd.games)
+                    self.fail()
+                    return None
+            self.remaining -= 1
+            self.in_flight += 1
+            self.input_inflight[spec.no] = spec
+            return spec
+
+    def _input_finish(self, no: int) -> None:
+        """対局 no が終わった (書き出した・書き出さなかった) ことを記録し、進み具合を保存する (lock を持って呼ぶ)。"""
+        spec = self.input_inflight.pop(no)
+        self.input_done[no] = spec.end
+        self.input_records_done += len(spec.scores)
+        while self.input_done_below in self.input_done:
+            self.input_offset = self.input_done.pop(self.input_done_below)
+            self.input_done_below += 1
+        self._save_input_progress()
+
+    def _save_input_progress(self) -> None:
+        handles = {"output": self.out, "branch": self.branch_out, "better": self.better_out,
+                   "pack": self.pack, "kifu": self.kifu}
+        state = {
+            "version": 1,
+            "inputs": self.input_files,
+            "done_below": self.input_done_below,
+            "offset": self.input_offset,
+            "done": {str(k): v for k, v in sorted(self.input_done.items())},
+            # 出力は書くたびに flush してあるので、ファイルの大きさが書き終えた対局までの位置
+            "sizes": {k: os.fstat(f.fileno()).st_size for k, f in handles.items() if f is not None},
+            "games_done": self.input_prev[0] + self.games_done,
+            "positions": self.input_prev[1] + self.positions,
+        }
+        tmp = self.progress_file.with_name(self.progress_file.name + ".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        # Windows ではウイルス対策ソフトなどが一瞬ファイルを開いていて置き換えに失敗することがあるので、少し待ってやり直す。
+        # それでも失敗したら前回の進み具合のまま続ける (再開時にその後の対局をもう一度解析するだけで、出力は壊れない)
+        for attempt in range(20):
+            try:
+                os.replace(tmp, self.progress_file)
+                return
+            except PermissionError as e:
+                if attempt == 19:
+                    log.warning("進み具合のファイル %s を更新できませんでした: %s", self.progress_file, e)
+                    return
+                time.sleep(0.05)
+
+    def input_summary(self) -> str:
+        rd = self.reader
+        s = f"入力から切り出した対局 {rd.games:,} 局 / {rd.records:,} 局面 (この実行で読んだ分)"
+        notes = [f"{label} {n:,}" for label, n in (("局面がつながらず別の対局にした", rd.splits),
+                                                   ("非合法手で打ち切った", rd.illegal),
+                                                   ("勝敗の欄が食い違った局面", rd.result_mismatch)) if n]
+        return s + (f" [{', '.join(notes)}]" if notes else "")
+
     def opening_summary(self) -> str:
         """「序盤 1,995 種類 / 2,000 局 (同じ序盤だった対局 0.3%)」の形 (lock を持った状態で呼ぶ)。"""
         rate = self.opening_repeats / max(1, self.opening_games)
@@ -2527,17 +2905,21 @@ class Shared:
             self.next_game += 1
             return n
 
-    def finish_unwritten(self) -> None:
+    def finish_unwritten(self, game_no: int | None = None) -> None:
         """書き出さずに終わった対局 (引き分けを書かない設定・開始局面の誤り) を、進み具合に数える。"""
         with self.lock:
             self.finished += 1
             self.in_flight -= 1
+            if self.input_mode and game_no is not None:
+                self._input_finish(game_no)
 
     def progress(self) -> str:
         """「12,345/1,700,000局 (0.7%) 1,469,050局面 | 残り 6日02:13 (11/19 14:05 完了予定、約 2.02億局面)」の形。
 
         lock を持った状態で呼ぶ。
         """
+        if self.input_mode:
+            return self.input_progress()
         total = self.cfg.games
         elapsed = time.monotonic() - self.t0
         s = (f"{self.games_done:,}/{total:,}局 ({100 * self.finished / total:.1f}%) "
@@ -2554,11 +2936,27 @@ class Shared:
             s += f" | 残り {fmt_duration(eta)} ({end:%m/%d %H:%M} 完了予定、約 {fmt_count(final_pos)}局面)"
         return s
 
-    def retry_game(self, timeout: bool) -> None:
-        """破棄した対局をなかったことにして、代わりの 1 局を指せるようにする。"""
+    def input_progress(self) -> str:
+        """--input-psv の進み具合 (lock を持った状態で呼ぶ)。残り時間は入力をすべて解析するときの見込み。"""
+        total = self.reader.total
+        done = self.input_records_done
+        elapsed = time.monotonic() - self.t0
+        s = (f"{self.games_done:,}局 {self.positions:,}局面 | 入力 {done:,}/{total:,}局面 "
+             f"({100 * done / max(1, total):.1f}%) {fmt_duration(elapsed)}")
+        run = done - self.input_records_start - self.input_skipped_records  # この実行で解析した入力の局面
+        if run > 0 and done < total:
+            eta = elapsed / run * (total - done)
+            end = datetime.now() + timedelta(seconds=eta)
+            s += f" | 残り {fmt_duration(eta)} ({end:%m/%d %H:%M} 完了予定)"
+        return s
+
+    def retry_game(self, timeout: bool, game_no: int | None = None) -> None:
+        """破棄した対局をなかったことにして、代わりの 1 局を指せるようにする (--input-psv では同じ対局をやり直す)。"""
         with self.lock:
             self.remaining += 1
             self.in_flight -= 1
+            if self.input_mode and game_no is not None:
+                self.input_retry.append(self.input_inflight.pop(game_no))
             if timeout:
                 self.timeouts += 1
             else:
@@ -2659,15 +3057,18 @@ class Shared:
             if n_unconf:
                 adopted += f" 未確定の詰みで除外 {n_unconf}"
             self.unconfirmed_skipped += n_unconf
+            if self.input_mode:
+                self._input_finish(game_no)
             branch_desc = ""
             if branch is not None:
                 branch_desc = f" 枝{len(branch[0])}局面 {t_branch:.1f}s"
             if better is not None:
                 branch_desc += f" 別解{len(better[0])}局面 {t_better:.1f}s"
+            play_desc = "" if self.input_mode else f"対局{t_play:.1f}s "
             log.info(
-                "game %d [w%d]%s: %d手 %s(%s) 書出%d局面 (%s) 対局%.1fs 解析%.1fs%s | 累計 %s",
+                "game %d [w%d]%s: %d手 %s(%s) 書出%d局面 (%s) %s解析%.1fs%s | 累計 %s",
                 game_no, worker, seating, game.start_ply + len(game.moves) - 1, winner, game.result.reason, len(arr),
-                adopted, t_play, t_ana, branch_desc, self.progress(),
+                adopted, play_desc, t_ana, branch_desc, self.progress(),
             )
             if self.branch_out is not None and self.games_done % 1000 == 0:
                 log.info("%s", self.branch_summary())
@@ -2697,7 +3098,7 @@ class Shared:
     def close(self) -> None:
         # 書き込みに失敗した後 (ディスクがいっぱいなど) は、close の flush でも同じエラーになる。
         # 1 つのファイルで失敗しても残りは閉じ、エラーとして終わる
-        for f in (self.out, self.branch_out, self.better_out, self.kifu, self.io_log):
+        for f in (self.out, self.branch_out, self.better_out, self.pack, self.kifu, self.io_log):
             if f is None:
                 continue
             try:
@@ -2836,7 +3237,14 @@ def worker_main(wid: int, shared: Shared, start_lines: list[str]) -> None:
     consecutive_errors = 0
     consecutive_timeouts = 0
     try:
-        while (game_no := shared.take_game()) is not None:
+        while True:
+            spec: InputGame | None = None
+            if shared.input_mode:
+                if (spec := shared.take_input()) is None:
+                    break
+                game_no = spec.no
+            elif (game_no := shared.take_game()) is None:
+                break
             if engine is None:
                 try:
                     engine = start_engines(cfg, wid, shared.io_log)
@@ -2849,7 +3257,10 @@ def worker_main(wid: int, shared: Shared, start_lines: list[str]) -> None:
             seat = (WHITE, BLACK) if cfg.swap_colors and cfg.separate_engines and game_no % 2 else (BLACK, WHITE)
             try:
                 t0 = time.monotonic()
-                game = play_game(engine, cfg, rng, start_lines, seat, game_no)
+                if spec is not None:
+                    game = input_game(engine, spec, cfg)
+                else:
+                    game = play_game(engine, cfg, rng, start_lines, seat, game_no)
                 t1 = time.monotonic()
                 analyze_game(engine, game, cfg.analysis_go_args, cfg.analysis_use_book, cfg.analysis_passes,
                              cfg.analysis_order, cfg.analysis_engine)
@@ -2862,10 +3273,10 @@ def worker_main(wid: int, shared: Shared, start_lines: list[str]) -> None:
                 if cfg.output_better and not (cfg.skip_draw_games and game.result and game.result.winner is None):
                     betters = better_game(engine, game, cfg)
                 t4 = time.monotonic()
-            except ValueError as e:  # 開始局面ファイルの不備
+            except ValueError as e:  # 開始局面ファイルの不備 (--input-psv では入力の対局の不備)
                 consecutive_errors += 1
                 log.error("game %d [w%d] を破棄: %s", game_no, wid, e)
-                shared.finish_unwritten()
+                shared.finish_unwritten(game_no)
                 if consecutive_errors >= 3:
                     log.error("[w%d] エラーが続いたため停止します", wid)
                     shared.fail()
@@ -2879,7 +3290,7 @@ def worker_main(wid: int, shared: Shared, start_lines: list[str]) -> None:
                             game_no, wid, e)
                 quit_engines(engine, force=True)
                 engine = None
-                shared.retry_game(timeout=True)
+                shared.retry_game(timeout=True, game_no=game_no)
                 if consecutive_timeouts >= cfg.max_consecutive_timeouts:
                     log.error("[w%d] タイムアウトが %d 局続いたため停止します", wid, consecutive_timeouts)
                     shared.fail()
@@ -2892,7 +3303,7 @@ def worker_main(wid: int, shared: Shared, start_lines: list[str]) -> None:
                           game_no, wid, e)
                 quit_engines(engine, force=True)
                 engine = None
-                shared.retry_game(timeout=False)
+                shared.retry_game(timeout=False, game_no=game_no)
                 if consecutive_errors >= 3:
                     log.error("[w%d] エラーが続いたため停止します", wid)
                     shared.fail()
@@ -2903,7 +3314,7 @@ def worker_main(wid: int, shared: Shared, start_lines: list[str]) -> None:
             if cfg.skip_draw_games and game.result and game.result.winner is None:
                 log.info("game %d [w%d]: 引き分けのため書き出しません (%s)",
                          game_no, wid, game.result.reason)
-                shared.finish_unwritten()
+                shared.finish_unwritten(game_no)
                 continue
             arr, details = game_to_psv(game, cfg)
             pack = None
@@ -2932,6 +3343,60 @@ def worker_main(wid: int, shared: Shared, start_lines: list[str]) -> None:
     finally:
         if engine is not None:
             quit_engines(engine)
+
+
+def expand_input_paths(paths: list[Path]) -> list[Path]:
+    """Windows のコマンドプロンプトは games*.psv を展開しないので、ワイルドカードはここで展開する。"""
+    out: list[Path] = []
+    for p in paths:
+        if not p.exists() and any(ch in str(p) for ch in "*?["):
+            matched = sorted(glob.glob(str(p)))
+            if not matched:
+                raise SystemExit(f"一致するファイルがありません: {p}")
+            out += [Path(m) for m in matched]
+        else:
+            out.append(p)
+    return out
+
+
+def check_input_mode(cfg: argparse.Namespace, start_lines: list[str]) -> None:
+    """--input-psv と一緒に使えない設定を確かめる。"""
+    if cshogi is None:
+        raise SystemExit("--input-psv には cshogi が必要です (pip install cshogi。AVX2 のない CPU では cshogi パッチの"
+                         "setup.py でビルドしたもの)")
+    for p in cfg.input_psv:
+        if not p.is_file():
+            raise SystemExit(f"入力 PSV がありません: {p}")
+        if p.stat().st_size % PSV_STRUCT.size:
+            log.warning("%s の大きさが 40 バイトの倍数ではありません。末尾の %d バイトは読みません",
+                        p, p.stat().st_size % PSV_STRUCT.size)
+    outs = [x.resolve() for x in (cfg.output, cfg.output_branch, cfg.output_better, cfg.pack_out) if x is not None]
+    for p in cfg.input_psv:
+        if p.resolve() in outs:
+            raise SystemExit(f"入力 PSV と出力ファイルが同じです: {p}")
+    if any(x is not None for x in (cfg.play_nodes, cfg.play_time, cfg.play_depth, cfg.play_clock, cfg.play_fischer)):
+        raise SystemExit("--input-psv では対局しないので、--play-* は指定しないでください (思考量は --analysis-* で指定する)")
+    if (cfg.analysis_nodes, cfg.analysis_time, cfg.analysis_depth) == (None, None, None):
+        raise SystemExit("--input-psv では、解析の思考量を --analysis-nodes / --analysis-time / --analysis-depth で"
+                         "指定してください")
+    if cfg.analysis_passes < 1:
+        raise SystemExit("--input-psv では --analysis-passes を 1 以上にしてください")
+    # シャッフルした PSV では 1 局 1 局面ばかりになるので、エンジンを動かす前に先頭の局面で確かめる
+    probe = PsvGameReader(cfg.input_psv)
+    for _ in itertools.islice(probe, 2000):
+        if probe.records >= 20000:
+            break
+    if probe.games >= 50 and probe.records < 2 * probe.games:
+        raise SystemExit(f"入力 PSV の先頭 {probe.records:,} 局面を 1 局ずつに分けると {probe.games:,} 局になり、1 局あたり "
+                         f"{probe.records / probe.games:.2f} 局面しかありません。シャッフルした PSV では対局の区切りがわからない"
+                         "ので、kifu_to_psv.py などで作った未シャッフルの PSV を指定してください")
+    if start_lines:
+        raise SystemExit("--input-psv では --startpos-file は使えません (開始局面は入力 PSV の対局のもの)")
+    if cfg.swap_colors:
+        log.warning("--input-psv では先後を入れ替えて指すことがないので --swap-colors は無視します")
+        cfg.swap_colors = False
+    if cfg.games is not None and cfg.games < 1:
+        raise SystemExit("--games は 1 以上を指定してください")
 
 
 def load_start_lines(path: Path | None) -> list[str]:
@@ -3061,14 +3526,27 @@ def build_parser() -> argparse.ArgumentParser:
                      help="1 局ごとに先後を入れ替える (偶数番の局は --engine-black 側が先手、奇数番の局は "
                           "--engine-white 側が先手)。--option-black などの設定・換算はエンジンについて回る")
     p.add_argument("--output", type=Path, required=True, help="出力 PSV ファイル (追記)")
-    p.add_argument("--games", type=int, default=100, help="対局数")
+    p.add_argument("--games", type=int, default=None,
+                   help="対局数 (既定 100)。--input-psv では、この実行で解析する対局数の上限 (既定は入力のすべて)")
     p.add_argument("--workers", type=int, default=1,
                    help="並列に指す対局数 (1 対局につきエンジン 1 プロセス、先後で別々のエンジンなら 2 プロセス)")
     p.add_argument("--threads", type=int, default=4,
                    help="エンジン 1 プロセスあたりの探索スレッド数 (USI の Threads)。"
                         "2 以上だと探索が非決定的になり棋譜が散る")
-    play = p.add_argument_group("対局時の思考量 (どれか 1 つを必ず指定)")
-    g = play.add_mutually_exclusive_group(required=True)
+    inp = p.add_argument_group(
+        "棋譜 PSV の解析 (--input-psv): 対局の代わりに、kifu_to_psv.py などで作った未シャッフルの PSV の対局を解析する")
+    inp.add_argument("--input-psv", type=Path, nargs="+", action="extend", default=[], metavar="PSV",
+                     help="解析する PSV (複数可。並べた順に続けて読む。ワイルドカード可)。局面のつながりで 1 局ずつに分け、"
+                          "勝敗は PSV の game_result を使う。--play-* は指定しない。思考量は --analysis-* で指定する")
+    inp.add_argument("--input-score", choices=["ignore", "play"], default="ignore",
+                     help="入力 PSV の評価値の扱い。ignore=使わない (評価値は解析だけで決める), play=対局時の評価値として "
+                          "--score-select の候補に入れる (PSV の値のまま。--score-rescale の倍率は掛けない。"
+                          "1 局の評価値がすべて 0 なら、評価値のない PSV とみなして使わない)")
+    inp.add_argument("--input-append", action="store_true",
+                     help="進み具合のファイル (出力.input-progress.json) がなく、出力ファイルにすでに中身があるときも追記する "
+                          "(既定では、同じ入力を 2 度解析して重ならないよう止める)")
+    play = p.add_argument_group("対局時の思考量 (どれか 1 つを必ず指定。--input-psv では指定しない)")
+    g = play.add_mutually_exclusive_group()
     g.add_argument("--play-nodes", type=int, metavar="N", help="1 手あたりの探索ノード数 (go nodes N)")
     g.add_argument("--play-time", type=int, metavar="MS", help="1 手あたりの思考時間 ミリ秒 (go movetime MS)")
     g.add_argument("--play-depth", type=int, metavar="D", help="1 手あたりの探索深さ (go depth D)")
@@ -3248,6 +3726,19 @@ def main(argv: list[str] | None = None) -> int:
     cfg.board_impl = "cshogi" if cfg.board in ("auto", "cshogi") and cshogi is not None else "python"
     cfg.priority_flags = set_priority(cfg.priority)
     start_lines = load_start_lines(cfg.startpos_file)
+    cfg.input_psv = expand_input_paths(cfg.input_psv)
+    if cfg.input_psv:
+        check_input_mode(cfg, start_lines)
+        cfg.random_opening_ply = (0, 0)  # 序盤のランダム手は指さない (表示と確認のため)
+        cfg.random_opening_pieces = "any"
+        if cfg.games is None:
+            cfg.games = 1 << 62  # 入力のすべて
+    else:
+        if all(x is None for x in (cfg.play_nodes, cfg.play_time, cfg.play_depth, cfg.play_clock, cfg.play_fischer)):
+            raise SystemExit("対局時の思考量を --play-nodes / --play-time / --play-depth / --play-clock / --play-fischer の"
+                             "どれかで指定してください (棋譜 PSV を解析するなら --input-psv)")
+        if cfg.games is None:
+            cfg.games = 100
 
     if cfg.threads < 1 or cfg.workers < 1:
         raise SystemExit("--threads と --workers は 1 以上を指定してください")
@@ -3313,6 +3804,9 @@ def main(argv: list[str] | None = None) -> int:
             cfg.play_desc = f"フィッシャー 持ち時間 {fmt_sec(main_ms)} + 1手 {fmt_sec(extra_ms)} 加算"
             cfg.time_control_kif = f"{fmt_sec(main_ms)}+1手ごとに{fmt_sec(extra_ms)}加算"
         cfg.play_desc += f" (時間切れの猶予 {cfg.clock_margin}ms)"
+    elif cfg.input_psv:
+        cfg.play_go_args = None
+        cfg.play_desc = "なし (--input-psv)"
     else:
         cfg.play_go_args = go_args(cfg.play_nodes, cfg.play_time, cfg.play_depth)
         cfg.play_desc = f"go {cfg.play_go_args}"
@@ -3379,7 +3873,8 @@ def main(argv: list[str] | None = None) -> int:
         if cfg.better_result_scale <= 0:
             raise SystemExit("--better-result-scale は正の値を指定してください")
 
-    if (cfg.games > 1 and not start_lines and cfg.random_opening_ply[1] == 0 and cfg.threads == 1):
+    if (not cfg.input_psv and cfg.games > 1 and not start_lines and cfg.random_opening_ply[1] == 0
+            and cfg.threads == 1):
         log.warning("開始局面ファイル・ランダム序盤なし、かつ 1 スレッドです。"
                     "探索が決定的だと毎局同じ棋譜になります")
     cpus = os.cpu_count() or 1
@@ -3412,6 +3907,12 @@ def main(argv: list[str] | None = None) -> int:
              f" scale={cfg.score_mean_scale:g} 詰みの食い違い={cfg.mate_conflict}"
              if cfg.score_select in ("mean", "mean-analysis") else "", cfg.score_unit,
              "" if cfg.separate_engines else " " + rescale_desc(cfg.score_rescales[BLACK]))
+    if cfg.input_psv:
+        total = sum(p.stat().st_size // PSV_STRUCT.size for p in cfg.input_psv)
+        log.info("入力: %s (%d ファイル, %d 局面) 入力の評価値: %s / 進み具合: %s",
+                 cfg.input_psv[0] if len(cfg.input_psv) == 1 else f"{cfg.input_psv[0]} ほか",
+                 len(cfg.input_psv), total, {"ignore": "使わない", "play": "対局時の評価値として候補に入れる"}[cfg.input_score],
+                 input_progress_path(cfg.output))
     log.info("対局: %s / 解析: go %s x %d回 (%s) / Threads=%d workers=%d ランダム序盤=%s手%s",
              cfg.play_desc, cfg.analysis_go_args or "-", cfg.analysis_passes, cfg.analysis_order,
              cfg.threads, cfg.workers,
@@ -3443,7 +3944,9 @@ def main(argv: list[str] | None = None) -> int:
                      "早めに指します。短い持ち時間では --option NetworkDelay=0 --option NetworkDelay2=0 などで調整できます")
 
     shared = Shared(cfg)
-    if shared.next_game > 0:
+    if cfg.input_psv:
+        pass
+    elif shared.next_game > 0:
         log.info("%s に前回までの棋譜があるので、局番号 %d から続けます", cfg.kifu_out, shared.next_game)
     elif seed_given and shared.existing_records > 0:
         # 局番号が 0 からになるので、そのままだと前回と同じ seed・局番号の組で同じ序盤 (1 スレッドの
@@ -3472,6 +3975,13 @@ def main(argv: list[str] | None = None) -> int:
             pass
     finally:
         shared.close()
+    if cfg.input_psv:
+        log.info("%s", shared.input_summary())
+        with shared.lock:
+            log.info("入力の進み具合: %s", shared.input_progress())
+        if shared.input_done_below >= shared.reader.next_no and not shared.input_inflight and not shared.failed:
+            if shared.reader.records + shared.input_records_start >= shared.reader.total:
+                log.info("入力 PSV をすべて解析し終えました (%s)", input_progress_path(cfg.output))
     log.info("完了: %d 局, %d 局面 → %s (%d bytes)%s", shared.games_done, shared.positions,
              cfg.output, cfg.output.stat().st_size if cfg.output.exists() else 0,
              "".join(f"  {label}でやり直した対局 {n}" for label, n in
@@ -3506,7 +4016,7 @@ def main(argv: list[str] | None = None) -> int:
                      cfg.engine_specs[WHITE].path.stem + " (--engine-white 側)", shared.time_losses[WHITE])
         else:
             log.info("時間切れ負け: %d局", shared.time_losses[0])
-    if cfg.separate_engines and shared.games_done:
+    if cfg.separate_engines and shared.games_done and not cfg.input_psv:  # --input-psv の勝敗は棋譜のもの
         a, b, d = shared.engine_score
         names = [f"{cfg.engine_specs[s].path.stem} ({ja})" for s, ja in ((BLACK, "--engine-black 側"),
                                                                        (WHITE, "--engine-white 側"))]
