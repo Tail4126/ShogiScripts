@@ -14,6 +14,8 @@
   psv_rescore.py で探索し直して評価値を入れる。対局の勝敗を残すため、--keep-result と、
   対局の局面をすべて残すための --no-dedup を付ける:
       psv_rescore.py games.psv --output games_scored.psv --engine ... --depth 8 --no-dedup --keep-result
+  yo_selfplay_psv.py --input-psv games.psv ... で、自己対局と同じように逆順解析して評価値を入れることもできる
+  (枝分かれ局面・tree.psv なども出せる。出力の PSV は対局の順のまま渡す)。
   --score comment にすると、棋譜のコメントの評価値を使う (コメントに評価値がない局面は書かない)。
     CSA : 指し手の後の「'** 123 ...」「'* 123 ...」(floodgate の形式)
     KIF / KI2 : 指し手の後の「*」で始まるコメントの「評価値 123」「評価値=123」 (ShogiGUI・将棋所などの解析の形式)

@@ -40,6 +40,22 @@ SearchTreeSampleRate の確率で SearchTreeSampleFile に書き出す。その�
     今の版の選び方と同じなので切り替える。使っていれば前の版の選び方で続ける)。
     今の版の --sample-rate / --max-positions の選び方は、前の版とは違う局面になる (同じ seed でも)。
 
+探索木の局面の書き出し (--option SearchTreeSampleFile=tree.psv)
+  ENABLE_SEARCH_TREE_SAMPLING 付きのやねうら王なら、yo_selfplay_psv.py と同じく
+      --option SearchTreeSampleFile=tree.psv --option SearchTreeSampleMode=DepthLeaf --option SearchTreeSampleRate=1
+  のように指定すると、探索し直す探索の木の局面を tree.psv に書き出す (相対パスは本スクリプトを実行したフォルダから
+  見た位置)。書いた tree.psv は、また psv_rescore.py の入力にできる。
+  - エンジンはそれぞれ自分だけの一時ファイル (tree.psv.w00.tmp, tree.psv.w01.tmp, ...) に書き、ワーカーがチャンクの
+    探索を終えるたびに読んで渡す。tree.psv には本スクリプトがチャンクの順に書くので、局面の並びは --workers の数や
+    再開によらない (SearchTreeSampleMode=DepthLeaf で SearchTreeSamplePerSearch=0 なら、中身も同じになる)。
+  - やねうら王は 1 回の探索の局面を bestmove を返した後に書くので、チャンクの終わりに収集を止めて go depth 1 を
+    1 回送り、書き終わったのを確かめてから読む (64 局面に 1 回、1 ミリ秒ほど)。
+  - 途中で止めて再開すると、tree.psv を前回書き終えた位置まで切り詰めてから続ける (同じチャンクの分が二重に入らない)。
+  - tree.psv がすでにあれば、その後ろに追記する。--restart (--force) で最初からやり直すと、前回この出力の探索で
+    tree.psv に書いた分を消す (最後まで終わった探索の分も、<出力>.tree.json に記録した位置で消す。
+    その後に別の実行が追記していれば、消さずに知らせる)。
+  - SearchTreeSampleMode=DepthLeaf は --depth の探索でしか書き出さない。
+
 注意
   - 探索木の局面には本当の勝敗がない。--result-scale S を付けると、yo_selfplay_psv.py の枝分かれ局面
     (--branch-result-scale) と同じく、勝率 1 / (1 + exp(-評価値 / S)) で勝ち (1) / 負け (-1) を引いて入れる
@@ -715,6 +731,7 @@ class ChunkResult:
     written: int = 0
     mates: int = 0
     pairs: list[tuple[int, int]] = field(default_factory=list)  # (静的評価, 探索の評価値) 詰み以外
+    tree: bytes = b""  # このチャンクの探索でエンジンが書いた探索木の局面 (SearchTreeSampleFile を指定したとき)
 
 
 class Worker:
@@ -728,13 +745,28 @@ class Worker:
         self.board = cshogi.Board()
         self.consecutive_errors = 0
         self.send_error: ysp.EngineError | None = None  # begin で送れなかったとき (finish でやり直す)
+        # 探索木の局面: このエンジンだけが書く一時ファイル。チャンクごとに読んで親プロセスに渡し、空にする
+        self.tree_tmp = tree_tmp_path(cfg.tree_out, wid) if cfg.tree_out else None
+        self.tree_pending = False  # 一時ファイルに、まだ書き終わりを確かめていない探索があるか
+        if self.tree_tmp is not None:
+            self.tree_tmp.write_bytes(b"")  # 前回の実行の残り (書き出していないチャンクの分) を消す
 
     def start(self) -> ysp.UsiEngine:
         """エンジンを用意する (なければ起動して isready を済ませる)。"""
         if self.engine is None:
             cfg = self.cfg
-            e = ysp.UsiEngine(cfg.engine, cfg.engine_cwd, list(cfg.engine_opts), f"w{self.wid}", self.io_log,
+            opts = list(cfg.engine_opts)
+            if self.tree_tmp is not None:
+                # 探索中に強制終了したときの書きかけのレコードを切り落としてから、続きを書かせる
+                ysp.repair_sample_tail(self.tree_tmp, f"w{self.wid}")
+                opts = [(k, str(self.tree_tmp) if k == ysp.SAMPLE_FILE_OPT else v) for k, v in opts]
+            e = ysp.UsiEngine(cfg.engine, cfg.engine_cwd, opts, f"w{self.wid}", self.io_log,
                               cfg.go_timeout, cfg.prefer_exact, cfg.priority_flags)
+            if self.tree_tmp is not None:
+                # 局面の探索で集め、書き終わりを確かめる探索 (collect_tree) では止める (起動時の setoption で送ってある)
+                e.sample_rate = cfg.tree_rate
+                e.sample_on = True
+                e.sample_all = False
             try:
                 e.new_game(isready_each_game=True)
             except ysp.EngineError:
@@ -757,7 +789,8 @@ class Worker:
         """探索する。エンジンが落ちたら 1 回だけ起動し直してやり直す。"""
         for attempt in range(first_attempt, 2):
             try:
-                res = self.start().go(f"position sfen {sfen}", self.cfg.go_args)
+                self.tree_pending = True
+                res = self.start().go(f"position sfen {sfen}", self.cfg.go_args, tree_sample=True)
                 self.consecutive_errors = 0
                 return res
             except ysp.EngineTimeout:
@@ -775,7 +808,8 @@ class Worker:
     # 前の局面の後始末をすると、その間もエンジンは探索を続けられる。失敗したときの扱いは search と同じ。
     def begin(self, sfen: str) -> None:
         try:
-            self.start().go_send(f"position sfen {sfen}", self.cfg.go_args)
+            self.tree_pending = True
+            self.start().go_send(f"position sfen {sfen}", self.cfg.go_args, tree_sample=True)
             self.send_error = None
         except ysp.EngineError as e:
             self.send_error = e
@@ -800,6 +834,26 @@ class Worker:
             raise err
         log.warning("[w%d] %s (起動し直してやり直します)", self.wid, err)
         return self.search(sfen, first_attempt=1)
+
+    def collect_tree(self, sfen: str | None) -> bytes:
+        """このチャンクの探索でエンジンが一時ファイルに書いた探索木の局面を読み、一時ファイルを空にする。
+
+        やねうら王は 1 回の探索の局面を bestmove を返した後に追記するので、収集を止めて (setoption) から
+        短い探索 (go depth 1) を 1 回して、前の探索が書き終わったのを確かめてから読む
+        (setoption も go も、前の探索が終わるまで待ってから処理される)。sfen はこのチャンクで最後に探索した局面。
+        """
+        assert self.tree_tmp is not None
+        if self.tree_pending and self.engine is not None and sfen is not None:
+            try:
+                self.engine.go(f"position sfen {sfen}", "depth 1", tree_sample=False)
+            except ysp.EngineError as e:  # 止まったエンジンは、それまでに書いた分がファイルに残っている
+                log.warning("[w%d] %s (探索木の局面の書き終わりを確かめられないので起動し直します)", self.wid, e)
+                self.drop()
+        self.tree_pending = False
+        data = self.tree_tmp.read_bytes() if self.tree_tmp.exists() else b""
+        data = data[:len(data) - len(data) % RECORD]  # 強制終了したときの書きかけのレコード
+        self.tree_tmp.write_bytes(b"")
+        return data
 
     def fresh(self) -> None:
         """置換表と探索の履歴を消す (isready)。起動したばかりのエンジンは済んでいるので何もしない。"""
@@ -868,6 +922,8 @@ class Worker:
                 sent = True
             self.record(recs[i], sf8[i], plies[i], res, out, parts, skip)
         out.data = b"".join(parts)
+        if self.tree_tmp is not None:
+            out.tree = self.collect_tree(todo[-1][1] if todo else None)
         return out
 
     def record(self, r: np.void, sfen8: np.ndarray, ply: int, res: ysp.GoResult, out: ChunkResult, parts: list[bytes], skip) -> None:
@@ -959,6 +1015,11 @@ def _proc_exit(w: Worker, io_log: IO[str] | None) -> None:
     finally:
         if io_log:
             io_log.close()
+        if w.tree_tmp is not None:  # 残っているのは書き出さなかった (途中で止めた) チャンクの分
+            try:
+                w.tree_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _proc_run(recs: np.ndarray) -> ChunkResult | None:
@@ -973,6 +1034,117 @@ def kill_pool(pool: ProcessPoolExecutor) -> None:
             p.terminate()
         except (OSError, AttributeError):
             pass
+
+
+# ---------------------------------------------------------------------------
+# 探索木の局面 (--option SearchTreeSampleFile=tree.psv)
+# ---------------------------------------------------------------------------
+# エンジンはそれぞれ自分だけの一時ファイル (tree.psv.w00.tmp …) に書き、ワーカーがチャンクの探索を終えるたびに
+# それを読んで親プロセスに渡す。親プロセスは探索結果と同じくチャンクの順に tree.psv へ書き、進み具合のファイルに
+# tree.psv の大きさを記録する。再開するときは記録した大きさまで切り詰めるので、同じチャンクの分が二重に入らない。
+
+
+def tree_tmp_path(tree: Path, wid: int) -> Path:
+    """エンジン wid が探索木の局面を書く一時ファイル。"""
+    return tree.with_name(f"{tree.name}.w{wid:02d}.tmp")
+
+
+def tree_info_path(output: Path) -> Path:
+    """最後まで終わった探索で書いた探索木の局面の位置 (--restart で前回の分を消すために残す)。"""
+    return output.with_name(output.name + ".tree.json")
+
+
+def setup_tree(cfg: argparse.Namespace, opts: list[tuple[str, str]]) -> None:
+    """SearchTreeSampleFile の指定を確かめ、cfg.tree_out (書き出す PSV) と cfg.tree_rate を決める。"""
+    cfg.tree_out = None
+    cfg.tree_rate = None
+    d = dict(opts)
+    value = d.get(ysp.SAMPLE_FILE_OPT, "")
+    used = [k for k in (ysp.SAMPLE_RATE_OPT, ysp.SAMPLE_MODE_OPT, ysp.SAMPLE_PER_SEARCH_OPT,
+                        *(name for name, _ in ysp.SAMPLE_LEAF_OPTS), "SearchTreeSampleBalanceScale") if k in d]
+    if not value:
+        if used:
+            log.warning("%s がないので、%s は使われません (探索木の局面は書き出しません)",
+                        ysp.SAMPLE_FILE_OPT, " / ".join(used))
+        return
+    tree = Path(value).resolve()  # 相対パスは本スクリプトを実行したフォルダから見た位置 (エンジンのフォルダではない)
+    if not tree.parent.is_dir():
+        raise SystemExit(f"{ysp.SAMPLE_FILE_OPT} のフォルダがありません: {tree.parent}")
+    if tree == cfg.output.resolve() or tree in {p.resolve() for p in cfg.inputs}:
+        raise SystemExit(f"{ysp.SAMPLE_FILE_OPT} に --output や入力と同じファイルは指定できません: {tree}")
+    rate = d.get(ysp.SAMPLE_RATE_OPT, "0")
+    try:
+        rate_ok = 0.0 < float(rate) <= 1.0
+    except ValueError:
+        rate_ok = False
+    if not rate_ok:
+        log.warning("%s が %r なので、探索木の局面は集まりません (0 より大きく 1 以下を指定してください)",
+                    ysp.SAMPLE_RATE_OPT, rate)
+    mode = d.get(ysp.SAMPLE_MODE_OPT, "Random")
+    if mode not in ("Random", "DepthLeaf"):
+        raise SystemExit(f"{ysp.SAMPLE_MODE_OPT} は Random か DepthLeaf を指定してください: {mode!r}")
+    if d.get("SearchTreeSampleWeight", "Uniform") not in ("Uniform", "Balanced"):
+        raise SystemExit(f"SearchTreeSampleWeight は Uniform か Balanced を指定してください: "
+                         f"{d.get('SearchTreeSampleWeight')!r}")
+    if mode == "DepthLeaf" and cfg.depth is None:
+        log.warning("%s=DepthLeaf は go depth の探索でしか局面を書き出さないので、--nodes / --movetime では "
+                    "何も集まりません (--depth を使ってください)", ysp.SAMPLE_MODE_OPT)
+    elif mode != "DepthLeaf" and any(name in d for name, _ in ysp.SAMPLE_LEAF_OPTS):
+        log.warning("%s が Random なので、%s は使われません", ysp.SAMPLE_MODE_OPT,
+                    " / ".join(name for name, _ in ysp.SAMPLE_LEAF_OPTS if name in d))
+    # エンジンが対応しているか (usi の応答のオプション名で調べる。評価関数は読まないのですぐ終わる)
+    e = ysp.UsiEngine(cfg.engine, cfg.engine_cwd, [], "check", None, cfg.go_timeout, False, cfg.priority_flags)
+    try:
+        names = set(e.usi_options)
+    finally:
+        e.quit()
+    if ysp.SAMPLE_FILE_OPT not in names:
+        raise SystemExit(f"{cfg.engine} には USI オプション {ysp.SAMPLE_FILE_OPT} がありません。"
+                         "ENABLE_SEARCH_TREE_SAMPLING 付きでビルドしたやねうら王 (NNUE / SFNN 版) を使ってください")
+    missing = [k for k in used if k not in names]
+    if missing:
+        raise SystemExit(f"{cfg.engine} には USI オプション {' / '.join(missing)} がありません。追加パッチ "
+                         "(YaneuraOu-masterX-extra) を当てて ENABLE_SEARCH_TREE_SAMPLING 付きでビルドしたやねうら王を"
+                         "使ってください")
+    cfg.tree_out = tree
+    cfg.tree_rate = rate
+    opts_desc = ", ".join(f"{k}={d[k]}" for k in used)
+    log.info("探索木の局面: %s に書き出します (%s。エンジンごとの一時ファイル %s を使います)",
+             tree, opts_desc or f"{ysp.SAMPLE_RATE_OPT}=0", tree_tmp_path(tree, 0).name.replace(".w00.", ".w*."))
+
+
+def undo_tree(output: Path, prog_path: Path) -> None:
+    """--restart: 前回この出力の探索で書いた探索木の局面を消す (前回始めたときの大きさまで tree.psv を切り詰める)。"""
+    info = None
+    from_progress = False
+    try:
+        if prog_path.exists():
+            info = json.loads(prog_path.read_text(encoding="utf-8")).get("tree")
+            from_progress = info is not None
+        if info is None and tree_info_path(output).exists():
+            info = json.loads(tree_info_path(output).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        log.warning("前回の探索木の局面の記録を読めないので、前回の分は消しません: %s", e)
+        return
+    tree_info_path(output).unlink(missing_ok=True)
+    if not info:
+        return
+    path, base, end = Path(info["path"]), int(info["base"]), int(info["bytes"])
+    if not path.exists():
+        return
+    size = path.stat().st_size
+    if size == base:
+        return
+    if size < base:
+        log.warning("%s が前回の探索を始めたときより短くなっているので、そのままにします", path)
+    elif from_progress or size == end:
+        # 途中で止めた探索なら、記録した位置より後ろも前回の探索の分 (記録する前に止まったチャンク)
+        with open(path, "r+b") as f:
+            f.truncate(base)
+        print(f"--restart: 前回の探索で {path} に書いた探索木の局面 {(size - base) // RECORD:,} 局面を消しました")
+    else:
+        log.warning("%s は前回の探索の後に追記されているので、前回の分 (%d〜%d バイト) は消しません",
+                    path, base, end)
 
 
 # ---------------------------------------------------------------------------
@@ -1051,7 +1223,9 @@ def build_parser() -> argparse.ArgumentParser:
     eng.add_argument("--engine", type=Path, help="やねうら王の実行ファイル")
     eng.add_argument("--engine-cwd", type=Path, default=None, help="エンジンの作業フォルダ (既定: 実行ファイルのフォルダ)")
     eng.add_argument("--option", action="append", default=[], metavar="NAME=VALUE",
-                     help="USI オプション (何回でも)。例 --option EvalDir=eval --option USI_Hash=256")
+                     help="USI オプション (何回でも)。例 --option EvalDir=eval --option USI_Hash=256。"
+                          "--option SearchTreeSampleFile=tree.psv で、探索し直す探索の木の局面を tree.psv に書き出す "
+                          "(ENABLE_SEARCH_TREE_SAMPLING 付きのやねうら王。「探索木の局面の書き出し」の節を参照)")
     eng.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2),
                      help="エンジンの数 (それぞれ Threads=1 で探索する。エンジン 1 つにつき Python の子プロセスを 1 つ使う)")
     g = eng.add_mutually_exclusive_group()
@@ -1159,11 +1333,13 @@ def main(argv: list[str] | None = None) -> int:
         opts.append(("USI_Hash", "64"))
     cfg.engine_opts = tuple(opts)
     cfg.priority_flags = ysp.set_priority(cfg.priority)
+    setup_tree(cfg, opts)
 
     # ---- 選別と再開 ----
     prog_path = progress_path(cfg.output)
     bits_path = bitmap_path(cfg.output)
     if cfg.restart:
+        undo_tree(cfg.output, prog_path)
         prog_path.unlink(missing_ok=True)
         bits_path.unlink(missing_ok=True)
     old = json.loads(prog_path.read_text(encoding="utf-8")) if prog_path.exists() else None
@@ -1185,6 +1361,7 @@ def main(argv: list[str] | None = None) -> int:
                   "score_rescale": list(cfg.score_rescale) if cfg.score_rescale else None,
                   "result_scale": cfg.result_scale, "keep_result": cfg.keep_result},
         "done_chunks": 0, "output_bytes": 0, "stats": new_stats(),
+        "tree": None,  # 探索木の局面: {"path", "base": 始めたときの大きさ, "bytes": 書き終えた位置, "written": 局面数}
     }
     not_same = (f"{prog_path} は別の入力か選別の条件で作られたものです。"
                 "最初からやり直すなら --force を付けてください")
@@ -1269,6 +1446,7 @@ def main(argv: list[str] | None = None) -> int:
     out_f = open(cfg.output, "r+b" if state["output_bytes"] else "wb")
     out_f.truncate(state["output_bytes"])
     out_f.seek(state["output_bytes"])
+    tree_f = open_tree(cfg, state, old)
     save_progress(prog_path, state)
 
     # ---- 探索 ----
@@ -1302,10 +1480,14 @@ def main(argv: list[str] | None = None) -> int:
             while state["done_chunks"] in done:
                 res = done.pop(state["done_chunks"])
                 out_f.write(res.data)
+                if tree_f is not None:
+                    tree_f.write(res.tree)
+                    state["tree"]["written"] += len(res.tree) // RECORD
                 merge_stats(state["stats"], res)
                 state["done_chunks"] += 1
             now = time.monotonic()
             if now - last_save >= 10 or state["done_chunks"] == n_chunks:
+                sync_tree(tree_f, state)
                 out_f.flush()
                 os.fsync(out_f.fileno())
                 state["output_bytes"] = out_f.tell()
@@ -1334,6 +1516,9 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             kill_pool(pool)
             pool.shutdown(wait=False, cancel_futures=True)
+        sync_tree(tree_f, state)
+        if tree_f is not None:
+            tree_f.close()
         out_f.flush()
         os.fsync(out_f.fileno())
         state["output_bytes"] = out_f.tell()
@@ -1342,6 +1527,9 @@ def main(argv: list[str] | None = None) -> int:
 
     searched = min(state["done_chunks"] * CHUNK, n_sel)
     print_stats(state["stats"], searched, cfg.score_unit)
+    if tree_f is not None:
+        t = state["tree"]
+        print(f"探索木の局面: {t['written']:,} 局面 → {t['path']} (ファイル全体 {t['bytes'] // RECORD:,} 局面)")
     if error is not None:
         log.error("止めました: %s", error)
         print(f"続きから再開するには同じコマンドをもう一度実行してください ({searched:,} / {n_sel:,} 局面まで済み)")
@@ -1349,10 +1537,54 @@ def main(argv: list[str] | None = None) -> int:
     if interrupted or state["done_chunks"] < n_chunks:
         print(f"続きから再開するには同じコマンドをもう一度実行してください ({searched:,} / {n_sel:,} 局面まで済み)")
         return 1
+    if state["tree"] is not None:  # --restart で、この探索で書いた探索木の局面を消せるように残す
+        tree_info_path(cfg.output).write_text(json.dumps(state["tree"], ensure_ascii=False), encoding="utf-8")
     prog_path.unlink()
     bits_path.unlink(missing_ok=True)
     print(f"完了: {cfg.output} ({state['output_bytes'] // RECORD:,} 局面, {time.monotonic() - t0:.0f} 秒)")
     return 0
+
+
+def open_tree(cfg: argparse.Namespace, state: dict, old: dict | None) -> IO[bytes] | None:
+    """探索木の局面の出力 (tree.psv) を開き、再開なら前回書き終えた位置まで切り詰める (state["tree"] を決める)。"""
+    old_tree = old.get("tree") if old else None
+    if cfg.tree_out is None:
+        if old_tree:
+            log.warning("前回は探索木の局面を %s に書き出していましたが、今回は %s の指定がないので書き出しません",
+                        old_tree["path"], ysp.SAMPLE_FILE_OPT)
+            state["tree"] = old_tree  # --restart で前回の分を消せるように残す
+        return None
+    path = cfg.tree_out
+    size = path.stat().st_size if path.exists() else 0
+    if old_tree and Path(old_tree["path"]) == path:
+        if size < old_tree["bytes"]:
+            raise SystemExit(f"{path} が前回より短くなっています。最初からやり直すなら --force を付けてください")
+        if size > old_tree["bytes"]:
+            print(f"{path} の末尾 {(size - old_tree['bytes']) // RECORD:,} 局面は、前回書き出す前に止まったチャンクの分なので消します")
+        state["tree"] = dict(old_tree)
+    else:
+        if old_tree:
+            log.warning("前回の探索木の局面の出力 (%s) と違うファイルに書き出します。前回の分はそのまま残ります",
+                        old_tree["path"])
+        if size % RECORD:
+            log.warning("%s の末尾 %d バイトが途中で切れたレコードなので切り詰めます", path, size % RECORD)
+            size -= size % RECORD
+        if size:
+            print(f"{path} にはすでに {size // RECORD:,} 局面あります。その後ろに追記します")
+        state["tree"] = {"path": str(path), "base": size, "bytes": size, "written": 0}
+    f = open(path, "r+b" if path.exists() else "wb")
+    f.truncate(state["tree"]["bytes"])
+    f.seek(state["tree"]["bytes"])
+    return f
+
+
+def sync_tree(tree_f: IO[bytes] | None, state: dict) -> None:
+    """tree.psv をディスクに書き、書き終えた位置を記録する (出力 PSV より先に。進み具合を保存する前に呼ぶ)。"""
+    if tree_f is None:
+        return
+    tree_f.flush()
+    os.fsync(tree_f.fileno())
+    state["tree"]["bytes"] = tree_f.tell()
 
 
 def fmt_eta(sec: float) -> str:
