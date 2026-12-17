@@ -787,7 +787,7 @@ def main(argv: list[str] | None = None) -> int:
         print("  終局理由: " + ", ".join(f"{r} {fmt_n(c)}" for r, c in sorted(k["reasons"].items(), key=lambda x: -x[1])))
         if k["dup_games"]:
             print(f"  注意: 同じ局番号が {k['dup_games']} 局分重なっています (古い版で生成を再開した分。"
-                  "kifujsonl_to_kif.py は別名で書き出すので問題ありません)")
+                  "kifu_convert.py は別名で書き出すので問題ありません)")
         for note in k["notes"]:
             print(f"  注意: {note}")
         if not len(k["extra_psv"]) and not len(k["extra_rows"]) and k["matched"]:

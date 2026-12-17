@@ -34,17 +34,17 @@
 
 棋譜 PSV の解析 (--input-psv)
 -----------------------------
-対局の代わりに、kifu_to_psv.py などで作った未シャッフルの PSV (1 局の局面が手数の順に並んだもの。
+対局の代わりに、kifu_convert.py などで作った未シャッフルの PSV (1 局の局面が手数の順に並んだもの。
 yo_selfplay_psv.py の --output も同じ) の対局を、上の 2〜6 と同じように解析して書き出す。
     yo_selfplay_psv.py --input-psv games.psv --output games_ana.psv --engine ... --analysis-depth 8
       [--output-branch branch.psv --output-better better.psv --option SearchTreeSampleFile=tree.psv ...]
 - 対局の分け方: レコードの局面にその指し手を指した局面が次のレコードの局面と同じで、gamePly が 1 増えていれば
   同じ対局、そうでなければ次の対局。開始局面は対局の最初のレコードの局面 (平手の初期局面なら startpos)。
   シャッフルした PSV は 1 局 1 局面ばかりになるので、始める前に先頭を調べて止める。
-  kifu_to_psv.py --score comment のように途中の局面が抜けた PSV では、抜けたところで別の対局に分かれる。
+  kifu_convert.py --skip-no-score のように途中の局面が抜けた PSV では、抜けたところで別の対局に分かれる。
 - 勝敗は PSV の game_result (本当の勝敗) を使う。終局理由は PSV にないので、最後の局面から推し量る
   (詰み / 千日手 / 負けた側の手番で終わった = resign / 勝った側の手番で終わった = declaration / それ以外 unknown)。
-- 書き出すのは入力にある局面だけ (kifu_to_psv.py が書かない最後の局面 (投了した側の手番の局面) は解析しない)。
+- 書き出すのは入力にある局面だけ (kifu_convert.py が書かない最後の局面 (投了した側の手番の局面) は解析しない)。
   sfen・指し手・gamePly・勝敗は入力のままで、評価値だけが解析の値になる。
 - 入力の評価値 (--input-score): ignore (既定) は使わない。play は「対局時の評価値」として --score-select の
   候補に入れる (値はそのまま。--score-rescale の倍率は掛けない。1 局の評価値がすべて 0 なら使わない)。
@@ -1689,7 +1689,7 @@ def clock_go_args(clock: tuple[str, int, int], remain: list[int], turn: int) -> 
 # ---------------------------------------------------------------------------
 # 入力 PSV の対局 (--input-psv)
 # ---------------------------------------------------------------------------
-# kifu_to_psv.py などで作った未シャッフルの PSV は、1 局の局面が手数の順に並んでいる。
+# kifu_convert.py などで作った未シャッフルの PSV は、1 局の局面が手数の順に並んでいる。
 # レコードの局面にそのレコードの指し手を指した局面が次のレコードの局面と同じで、gamePly が 1 増えていれば
 # 同じ対局、そうでなければ次の対局とみなして 1 局ずつ切り出し、対局の代わりにする。
 
@@ -1841,7 +1841,7 @@ def input_game(engines: Engines, spec: InputGame, cfg: argparse.Namespace) -> Ga
     """入力 PSV の 1 局を、対局を終えた Game と同じ形にする (解析・枝分かれなどは対局と同じ関数を使う)。
 
     --input-score play なら、PSV の評価値を対局時の評価値 (rec.play) にする。ただし 1 局の評価値が
-    すべて 0 (kifu_to_psv.py の --score zero) なら評価値がないものとして使わない。
+    すべて 0 (kifu_convert.py --drop-scores などで作ったもの) なら評価値がないものとして使わない。
     """
     board = make_board(spec.base, cfg.board_impl)
     game = Game(base=spec.base, start_ply=board.ply)
@@ -2273,7 +2273,7 @@ def game_to_psv(game: Game, cfg: argparse.Namespace) -> tuple[list[bytes], list[
             "ply": rec.game_ply,
             "move": rec.move_usi,
             # 入力 PSV の評価値 (--input-score play) は USI の表記ではないので "play" には書かず "input_score" に書く
-            # (kifujsonl_to_kif.py などは "play" を "cp 123" / "mate 5" の形として読むため)
+            # (kifu_convert.py などは "play" を "cp 123" / "mate 5" の形として読むため)
             "play": str(rec.play) if rec.play and rec.play.kind != "psv" else None,
             "analyses": [str(sc) if sc else None for sc in rec.analyses],
             "score": chosen[0] if chosen else None,
@@ -2824,7 +2824,7 @@ class Shared:
                 rd = self.reader
                 if rd.games >= 200 and rd.records < 2 * rd.games:
                     log.error("入力 PSV の 1 局あたりの局面数が %.2f しかありません。シャッフルした PSV では対局の"
-                              "区切りがわからないので、kifu_to_psv.py などで作った未シャッフルの PSV を指定してください",
+                              "区切りがわからないので、kifu_convert.py などで作った未シャッフルの PSV を指定してください",
                               rd.records / rd.games)
                     self.fail()
                     return None
@@ -3389,7 +3389,7 @@ def check_input_mode(cfg: argparse.Namespace, start_lines: list[str]) -> None:
     if probe.games >= 50 and probe.records < 2 * probe.games:
         raise SystemExit(f"入力 PSV の先頭 {probe.records:,} 局面を 1 局ずつに分けると {probe.games:,} 局になり、1 局あたり "
                          f"{probe.records / probe.games:.2f} 局面しかありません。シャッフルした PSV では対局の区切りがわからない"
-                         "ので、kifu_to_psv.py などで作った未シャッフルの PSV を指定してください")
+                         "ので、kifu_convert.py などで作った未シャッフルの PSV を指定してください")
     if start_lines:
         raise SystemExit("--input-psv では --startpos-file は使えません (開始局面は入力 PSV の対局のもの)")
     if cfg.swap_colors:
@@ -3534,7 +3534,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="エンジン 1 プロセスあたりの探索スレッド数 (USI の Threads)。"
                         "2 以上だと探索が非決定的になり棋譜が散る")
     inp = p.add_argument_group(
-        "棋譜 PSV の解析 (--input-psv): 対局の代わりに、kifu_to_psv.py などで作った未シャッフルの PSV の対局を解析する")
+        "棋譜 PSV の解析 (--input-psv): 対局の代わりに、kifu_convert.py などで作った未シャッフルの PSV の対局を解析する")
     inp.add_argument("--input-psv", type=Path, nargs="+", action="extend", default=[], metavar="PSV",
                      help="解析する PSV (複数可。並べた順に続けて読む。ワイルドカード可)。局面のつながりで 1 局ずつに分け、"
                           "勝敗は PSV の game_result を使う。--play-* は指定しない。思考量は --analysis-* で指定する")
