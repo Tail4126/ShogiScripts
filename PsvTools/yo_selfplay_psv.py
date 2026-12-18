@@ -1320,6 +1320,8 @@ def parse_start_line(line: str) -> tuple[str, list[str]]:
         rest = rest[1:]
     elif rest:
         raise ValueError(f"解釈できない行: {line!r}")
+    while rest and rest[-1] in ("resign", "win", "draw", "rep_draw", "timeout"):  # ShogiGUI の sfen の終局の語
+        rest = rest[:-1]
     return base, rest
 
 

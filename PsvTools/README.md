@@ -63,7 +63,7 @@ Windows のコマンドプロンプトだけで回せるようにしています
 | `psv_dup_stats.py` | 同じ局面がいくつあるか数え、多い順の一覧 (TSV) や開始局面ファイルを作る | 必要 |
 | `psv_rescore.py` | やねうら王の探索木サンプリング (`ENABLE_SEARCH_TREE_SAMPLING`) の PSV を解析し、重複を除いて探索し直し、評価値と最善手を入れて書き出す。探索し直す探索の木の局面も集められる。止めても続きから再開できる | 必要 |
 | `kifu_convert.py` | 棋譜・教師データの形式を相互に変換する (kif / kifu / ki2 / ki2u / csa / sfen / psv / hcpe / hcpe3 / pack / kifujsonl)。手持ちの棋譜を PSV に (評価値はあとで `psv_rescore.py --keep-result` で入れる)、生成時の棋譜 (JSONL) を ShogiGUI で見る KIF に、シャッフル前の PSV を BulletOu の progress-train 用の `.pack` に、など。書けない情報・補った情報を最後に表示する | 必要 |
-| `selfplay_match.py` | USI エンジンどうしを対局させ、勝率・Elo・SPRT を出す。棋譜は CSA で保存 | 必要 |
+| `selfplay_match.py` | USI エンジンどうしを対局させ、勝率・Elo・SPRT を出す。棋譜は floodgate と同じ形の CSA で保存 | 必要 |
 
 どのスクリプトも `--help` を付けて実行すると、すべてのオプションと説明が表示されます。
 
@@ -863,6 +863,8 @@ python C:\ShogiScripts\PsvTools\selfplay_match.py ^
 - 成績は **engine1 から見た値**です (勝率・Elo と 95% 信頼区間・LOS)。
 - 開始局面ファイル (`--openings`) の各局面を、先後を入れ替えて 2 局ずつ指します。
 - `--sprt 0,10` を付けると、「強くなった/なっていない」がはっきりした時点で打ち切ります。
+- `--kifu-dir` の棋譜は floodgate と同じ形の CSA です (指した側の評価値と読み筋は `'** 評価値 読み筋`、評価値は先手から見た値、
+  詰みは `%TORYO`)。`kifu_convert.py` で ShogiGUI の KIF にできます。
 
 強くなっていたら、その評価関数を次の世代の教師エンジンにして、ステップ 0 に戻ります。
 基準エンジンは「ものさし」なので、ふつうは変えません (変えると、世代ごとに評価値の大きさがずれてしまいます)。
@@ -898,9 +900,9 @@ python C:\ShogiScripts\PsvTools\kifu_convert.py games.hcpe3 --to psv -o games.ps
 
 | 形式 | 勝敗 | 終局理由 | 評価値 | 開始の手数 | 対局者名・ヘッダ | 消費時間 | コメント |
 |---|---|---|---|---|---|---|---|
-| kif / kifu | ○ | ○ | ○ (ShogiGUI の「**解析 0 … 評価値」の行) | ○ | ○ | ○ (秒) | ○ |
+| kif / kifu | ○ | ○ | ○ (ShogiGUI の「**対局」「**解析」の行。読み筋・深さ・ノード数も) | ○ | ○ | ○ (秒) | ○ |
 | ki2 / ki2u | ○ | ○ | ○ (同上) | ○ | ○ | × | ○ |
-| csa | ○ | ○ | ○ (floodgate の「'** 値」) | × | ○ (CSA にない項目は「'項目：値」) | ○ (秒) | ○ |
+| csa | ○ | ○ | ○ (floodgate の「'** 値 読み筋」) | × | ○ (CSA にない項目は「'項目：値」) | ○ (秒) | ○ |
 | sfen | × | × | × | ○ | × | × | × |
 | psv | ○ | 推し量る | ○ | ○ | × | × | × |
 | hcpe | ○ | 推し量る | ○ | × | × | × | × |
@@ -914,6 +916,15 @@ python C:\ShogiScripts\PsvTools\kifu_convert.py games.hcpe3 --to psv -o games.ps
 - hcpe3 に候補手のない対局 (棋譜からの変換) を書くときは、指した手 1 つ (訪問回数 1) を候補手にします (dlshogi は候補手のない局面を学習に使わないため)。
 - KIF / KI2 の変化 (分岐) は本譜だけを読みます。平手・駒落ち・局面図 (BOD、CSA の P1〜P9) から始まる棋譜、KI2 の「右・左・直・上・引・寄・打」、
   CSA の 1 ファイルに複数の対局に対応しています。文字コードは UTF-8 か cp932 かを自動で判定します。
+- **ShogiGUI・将棋所・floodgate の棋譜**を読めます。棋譜の評価値と読み筋も読みます。
+  - ShogiGUI: 「**対局」(指した手の探索) と「**解析」(局面の解析) の行。評価値は先手から見た値。
+  - 将棋所: 指し手の後のコメントの 1 行目の評価値 (「46++」「-11」「+Mate:23」。指した側から見た値) と 2 行目の読み筋。
+  - floodgate: `'** 24 -3334FU ...` (指した側の探索の評価値。**先手から見た値**。読み筋は次の手から)。
+  - 局面の評価値 (ShogiGUI の解析など) がない局面は、psv などに書くとき、対局時の評価値を指した後の局面の評価値として使います。
+- 書き出しは、KIF / KIFU / KI2 / KI2U が **ShogiGUI と同じ形** (ShogiGUI の棋譜を同じ形式に変換すると、元のファイルと
+  バイト単位で同じになります)、CSA が **floodgate と同じ形**です。
+- 最後の局面が詰んでいれば、終局理由は「詰み」になります (ShogiGUI・将棋所・floodgate は詰まされた側の投了と書くため)。
+  書くときは ShogiGUI・floodgate と同じく、詰みも「投了」・`%TORYO` と書きます。sfen の最後の `resign` (ShogiGUI) も読めます。
 - 同じ対局は既定ではすべて書きます (`--dedup-games` で 1 つだけ)。
 
 **手持ちの棋譜を教師にする** (`kifu_convert.py` → `psv_rescore.py --keep-result`)
@@ -943,8 +954,9 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py work\games.psv --output games_sco
 - floodgate なら `--min-rate 3500` で、両者のレーティングが 3500 以上の対局だけにできます。
   `--min-ply 16` のように付けると、16 手目より前の局面を psv / hcpe に書きません (pack は評価値なし、hcpe3 は候補手なしにします)。
 - 棋譜のコメントの評価値を使うときは `--drop-scores` を付けずに `--skip-no-score` を付けます (評価値のない局面を書きません)。
-  floodgate の `'** 123` (指した側から見た値) はいつも読みます。ShogiGUI・将棋所の「評価値 123」は `--comment-score black`
-  (先手から見た値) か `mover` (指した側から見た値) を付けたときだけ読みます。
+  ShogiGUI・将棋所・floodgate の評価値は、何も付けなくても読みます (floodgate の `'** 123` は先手から見た値)。
+  それ以外のソフトのコメントにある「評価値 123」は、`--comment-score black` (先手から見た値) か `mover` (指した側から見た値) を
+  付けたときだけ読みます。
   向きが逆だと、最後に「評価値の符号と勝敗の向きの一致」が 50% を下回るので分かります。ただし評価値の尺度がエンジンごとに違うので、
   学習には `psv_rescore.py` で入れ直した値を勧めます。
 
@@ -994,7 +1006,7 @@ python C:\ShogiScripts\PsvTools\kifu_convert.py teacher.jsonl --to kif ki2 csa -
 
 - `--game 12` のように局番号を指定すると、その局だけを変換します (何回でも)。
 - 各手に、対局時の評価値・解析値・PSV に採用した値がコメント (「**対局」「**解析 k」「*採用 … PSV値」) として入ります。
-  CSA では対局時の評価値を floodgate と同じ `'** 評価値` にします。どれも読み直すと元の値に戻ります。
+  CSA では対局時の評価値を floodgate と同じ `'** 評価値` (先手から見た値) にします。どれも読み直すと元の値に戻ります。
 - KIF / KI2 / CSA は既定で cp932 (Shift_JIS) です (UTF-8 にするなら `--encoding utf-8` か `--to kifu` / `ki2u`)。
 - 同じ局番号の対局が 2 つある JSONL (古い版で生成を再開した分) は、`game000012.kif` と `game000012_2.kif` に書き分けます。
 - `.pack` や hcpe3 の中身も、同じように `--to kif` で棋譜にして確かめられます。

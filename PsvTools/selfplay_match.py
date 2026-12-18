@@ -10,7 +10,8 @@ USI エンジン同士の対局 (自己対局) を行い、勝率・Elo・SPRT �
       投了, 詰み, 反則手, 入玉宣言 (bestmove win。条件を満たさなければ反則負け),
       千日手 (同一局面4回。連続王手の千日手は王手をかけ続けた側の負け), 最大手数, 時間切れ
   - 結果 : エンジン1から見た勝敗・先後別の成績・Elo と 95% 信頼区間・LOS・SPRT (任意)
-  - 棋譜 : CSA 形式で1局1ファイル (--kifu-dir)
+  - 棋譜 : floodgate と同じ形の CSA で1局1ファイル (--kifu-dir。kifu_convert.py の CSA の書き方を使う。
+          指した側の評価値は「'** 評価値 読み筋」(先手から見た値)、詰みは floodgate と同じく %TORYO)
   - 1局終わるごとの行に、残り時間と終了予定時刻の目安を出す (全スレッドが1局ずつ終えてから。
     SPRT で打ち切ったときは、それより早く終わる)
 
@@ -32,7 +33,6 @@ import traceback
 
 try:
     import cshogi
-    from cshogi import CSA
 except ImportError:
     sys.exit("error: cshogi がありません。 pip install cshogi でインストールしてください。")
 
@@ -128,7 +128,8 @@ class Engine:
         self._until("readyok", timeout)
 
     def go(self, position, go_args, timeout):
-        """bestmove と、最後に出た評価値 (cp。詰みは ±100000) と経過時間 (ms) を返す"""
+        """bestmove と、最後に出た評価値 (cp。詰みは ±100000) と経過時間 (ms) と、
+        棋譜用の評価値 (USI の「cp 12」「mate 5」など) と読み筋 (bestmove から) を返す"""
         self.send(f"position {position}")
         t0 = time.monotonic()
         self.send(f"go {go_args}")
@@ -136,6 +137,8 @@ class Engine:
         elapsed = int((time.monotonic() - t0) * 1000)
         score = None
         exact = None  # lowerbound / upperbound の付かない最後の評価値 (あればこちらを使う)
+        usi = exact_usi = None
+        pv = exact_pv = []
         for line in lines:
             if line.startswith("info") and " score " in line:
                 tok = line.split()
@@ -151,12 +154,16 @@ class Engine:
                 except (ValueError, IndexError):
                     continue
                 score = v
+                usi = f"{tok[i + 1]} {tok[i + 2]}"
+                pv = tok[tok.index("pv") + 1:] if "pv" in tok else []
                 if "lowerbound" not in tok and "upperbound" not in tok:
-                    exact = v
+                    exact, exact_usi, exact_pv = v, usi, pv
+                else:
+                    usi += " lowerbound" if "lowerbound" in tok else " upperbound"
         if exact is not None:
-            score = exact  # 評価値による判定 (--adj-score) に bound 付きの値を使わない
+            score, usi, pv = exact, exact_usi, exact_pv  # 評価値による判定 (--adj-score) に bound 付きの値を使わない
         tok = lines[-1].split()
-        return (tok[1] if len(tok) > 1 else "resign"), score, elapsed
+        return (tok[1] if len(tok) > 1 else "resign"), score, elapsed, (usi, pv)
 
     def gameover(self, result):
         try:
@@ -190,6 +197,9 @@ class Engine:
 #  開始局面
 # ---------------------------------------------------------------------------
 
+SFEN_TERMINAL = ("resign", "win", "draw", "rep_draw", "timeout")
+
+
 def parse_opening(line):
     """'startpos moves ...' / 'sfen ... moves ...' を (初期局面の sfen, 指し手リスト) にする"""
     line = line.strip()
@@ -199,6 +209,8 @@ def parse_opening(line):
     if " moves " in line:
         line, mv = line.split(" moves ", 1)
         moves = mv.split()
+        while moves and moves[-1] in SFEN_TERMINAL:  # ShogiGUI の sfen は最後に「resign」などを付ける
+            moves.pop()
     elif line.endswith(" moves"):
         line = line[:-len(" moves")]
     line = line.strip()
@@ -322,6 +334,7 @@ def play_game(eng_black, eng_white, opening, args):
 
     winner, reason = None, None
     ply = 0
+    start_time = datetime.datetime.now()
     while True:
         turn = board.turn
         if board.is_game_over():  # 合法手がない = 詰み
@@ -333,7 +346,7 @@ def play_game(eng_black, eng_white, opening, args):
         eng = engines[turn]
         pos = start_sfen_for_engine + (" moves " + " ".join(usi_moves) if usi_moves else "")
         try:
-            bm, score, ms = eng.go(pos, clock.go_args(), clock.timeout(turn))
+            bm, score, ms, info = eng.go(pos, clock.go_args(), clock.timeout(turn))
         except EngineError as ex:
             # Windows では Ctrl+C がエンジンにも届いて、こちらが中断を受け取る前にエンジンが終了することがある。
             # 少し待って中断かどうかを見分ける (中断なら、この対局は集計しない)
@@ -348,25 +361,25 @@ def play_game(eng_black, eng_white, opening, args):
         scores.append((turn, score))
         if not clock.consume(turn, ms):
             winner, reason = 1 - turn, "時間切れ"
-            record.append((None, bm, ms, score))
+            record.append((None, bm, ms, score, info))
             break
         if bm == "resign":
             winner, reason = 1 - turn, "投了"
-            record.append((None, bm, ms, score))
+            record.append((None, bm, ms, score, info))
             break
         if bm == "win":
             ok = board.is_nyugyoku()
             winner, reason = (turn, "入玉宣言") if ok else (1 - turn, "入玉宣言の反則")
-            record.append((None, bm, ms, score))
+            record.append((None, bm, ms, score, info))
             break
         m = board.move_from_usi(bm)
         if not m or not board.is_legal(m):
             winner, reason = 1 - turn, f"反則手 ({bm})"
-            record.append((None, bm, ms, score))
+            record.append((None, bm, ms, score, info))
             break
         board.push(m)
         usi_moves.append(bm)
-        record.append((m, bm, ms, score))
+        record.append((m, bm, ms, score, info))
         ply += 1
         gave_check.append(board.is_check())
 
@@ -399,36 +412,49 @@ def play_game(eng_black, eng_white, opening, args):
     for c, e in engines.items():
         e.gameover("draw" if winner is None else ("win" if winner == c else "lose"))
     return {"winner": winner, "reason": reason, "record": record, "sfen": sfen, "op_moves": op_moves,
-            "plies": len(op_moves) + ply}
+            "plies": len(op_moves) + ply, "start": start_time, "end": datetime.datetime.now()}
 
 
-CSA_END = {"投了": "%TORYO", "詰み": "%TSUMI", "時間切れ": "%TIME_UP", "入玉宣言": "%KACHI",
-           "入玉宣言の反則": "%ILLEGAL_MOVE", "千日手": "%SENNICHITE", "連続王手の千日手": "%OUTE_SENNICHITE",
-           "最大手数": "%JISHOGI", "評価値による判定": "%CHUDAN"}
+KIFU_REASON = {"投了": "resign", "詰み": "mate", "時間切れ": "time_loss", "入玉宣言": "declaration",
+               "入玉宣言の反則": "illegal", "千日手": "repetition", "連続王手の千日手": "perpetual_check",
+               "最大手数": "max_moves"}
 
 
 def save_kifu(path, game, names, info):
-    ex = CSA.Exporter(path, encoding="utf-8")
-    board = cshogi.Board(sfen=game["sfen"])
-    # init_board に sfen の文字列を渡すと、cshogi 側の不具合で平手以外のとき AttributeError になるので Board を渡す
-    ex.info(init_board=cshogi.Board(sfen=game["sfen"]), names=names, var_info=info)
-    for u in game["op_moves"]:
-        m = board.move_from_usi(u)
-        ex.move(m, time=0, comment="opening")
-        board.push(m)
-    for m, u, ms, score in game["record"]:
-        if m is None:
-            continue
-        # エンジンの評価値は手番側から見た値。CSA のコメントの評価値は先手から見た値として読まれる
-        # (将棋所・ShogiGUI など) ので、後手の手では符号を反転する
-        if score is not None and board.turn == cshogi.WHITE:
-            score = -score
-        ex.move(m, time=ms // 1000, comment=None if score is None else f"* {score}")
-        board.push(m)
-    r = game["reason"]
-    key = "反則手" if r.startswith("反則手") else ("エンジン異常" if r.startswith("エンジン異常") else r)
-    ex.endgame({"反則手": "%ILLEGAL_MOVE", "エンジン異常": "%CHUDAN"}.get(key, CSA_END.get(key, "%CHUDAN")))
-    ex.close()
+    """棋譜を floodgate と同じ形の CSA で書く (同じフォルダの kifu_convert.py の書き方を使う)。"""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import kifu_convert as kc
+
+    sfen = game["sfen"] if len(game["sfen"].split()) >= 4 else game["sfen"] + " 1"
+    g = kc.KGame(source=path, sfen=sfen)
+    g.names = list(names)
+    fmt = "%Y/%m/%d %H:%M:%S"
+    g.headers = [(kc.CSA_TO_KIF.get(k, "$" + k), v) for k, v in info.items()]
+    g.headers += [("開始日時", game["start"].strftime(fmt)), ("終了日時", game["end"].strftime(fmt))]
+    moves = list(game["op_moves"])
+    for k in range(len(moves)):
+        g.times[k] = 0
+        g.comments[k + 1] = ["opening"]
+    for m, u, ms, _score, (usi, pv) in game["record"]:
+        k = len(moves)
+        g.times[k] = ms
+        if usi:
+            # エンジンの評価値は手番側から見た値。CSA には floodgate と同じく先手から見た値で書く
+            g.extra[k] = {"play": usi, "play_info": {"pv": pv}} if pv else {"play": usi}
+        if m is not None:
+            moves.append(u)
+    g.moves = moves
+    r, w = game["reason"], game["winner"]
+    if r.startswith("反則手"):
+        reason = "illegal"
+    elif r in KIFU_REASON:
+        reason = KIFU_REASON[r]
+    else:  # 評価値による判定・エンジン異常: 中断として書き、理由と勝敗をコメントに残す
+        reason = "abort"
+        g.end_comments.append(f"{r}: " + ("引き分け" if w is None else f"{'先手' if w == 0 else '後手'}の勝ち"))
+    kc.set_result(g, w if reason != "abort" else None, reason, draw=w is None and reason != "abort")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(kc.game_to_csa(g)) + "\n")
 
 
 # ---------------------------------------------------------------------------
