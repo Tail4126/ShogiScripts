@@ -65,11 +65,16 @@ psv / hcpe の対局の区切り
   hcpe3               ○      ○      ○     一部*7  ○     ×     ×       ×      ×        ×  (候補手と訪問回数 ○)
   pack                ○      ○      ○     ○       ○     ○     ×       ×      ×        ×
   kifujsonl           ○      ○      ○     ○       ○     ○     ○       ○      ○(ミリ秒) ○  (yo_selfplay の解析値 ○)
-  *1 ShogiGUI の解析と同じ「**解析 0 候補1 時間 00:00.0 深さ 0 ノード数 0 評価値 123 読み筋」(先手から見た値) の行。
-     ShogiGUI で開くと評価値のグラフが出る。yo_selfplay_psv.py の JSONL の解析値 (対局時・解析ごと・採用) があれば、
-     「**対局」「**解析 k」「*採用 … PSV値」の行にし、読み直すと元の値に戻る (旧 kifujsonl_to_kif.py と同じ書き方)。
-  *2 floodgate と同じ「'** 123」(その手を指した側から見た、指した後の局面の値)。yo_selfplay の解析値があるときは
-     旧 kifujsonl_to_kif.py と同じく「'** 対局時の評価値」「'*解析 k」「'*採用」の行にする。
+  *1 ShogiGUI と同じ「**対局 候補1 時間 00:01.0 深さ 17/33 ノード数 … 評価値 2↓ 読み筋 ▲２六歩(27) …」(指した手の
+     探索) と「**解析 0 ○ 候補1 … 評価値 14 読み筋 △８四歩(83) …」(指した後の局面の解析) の行。評価値は先手から見た値。
+     ShogiGUI の棋譜は深さ・ノード数・時間・読み筋・一致の印 (○)・「**Engines」の行まで読んで書き戻すので、
+     ShogiGUI の KIF / KIFU / KI2 を同じ形式に変換すると元のファイルとバイト単位で同じになる。
+     局面の評価値しかない対局 (psv などから) は「**解析 0  候補1 時間 00:00.0 深さ 0 ノード数 0 評価値 123 読み筋 」の行。
+     yo_selfplay_psv.py の JSONL の解析値 (対局時・解析ごと・採用) があれば、「**対局」「**解析 k」「*採用 … PSV値」の行に
+     し、読み直すと元の値に戻る (旧 kifujsonl_to_kif.py と同じ書き方)。
+  *2 floodgate と同じ「'** 123 -3334FU +2625FU …」(指した側の探索の評価値 (先手から見た値) と、次の手からの読み筋)。
+     ShogiGUI の解析は「'*解析 0 ○ 候補1 … 評価値 14 読み筋 -8384FU …」(読み筋は CSA の表記) の行にする。
+     対局時の評価値も解析もない対局 (psv などから) は、局面の評価値を「'**」で書く。
   *3 CSA には手数の欄がない (局面図から始まる対局は 1 手目から数える)。
   *4 開始日時・終了日時・棋戦・場所・持ち時間・戦型は $START_TIME・$END_TIME・$EVENT・$SITE・$TIME_LIMIT・$OPENING に、
      それ以外 (表題など) はコメント行「'表題：…」にして、読むときに戻す。
@@ -84,10 +89,25 @@ psv / hcpe の対局の区切り
   - psv / hcpe の最後の局面 (指し手のない局面。yo_selfplay_psv.py の投了の局面など) は、psv と kifujsonl にだけ書く。
   - hcpe3 に候補手のない対局 (棋譜からの変換) を書くときは、指した手 1 つ (訪問回数 1) を候補手にする
     (dlshogi は候補手のない局面を学習に使わないため)。
+  - 読める棋譜の評価値と読み筋 (--drop-scores で読まない):
+      ShogiGUI   「**対局」(指した手の探索の値)・「**解析」(局面の解析の値)。評価値は先手から見た値
+      将棋所     指し手の後のコメントの 1 行目「46++」「-11」「+Mate:23」(指した側から見た値。++ は下限値、-- は上限値
+                 として読む) と 2 行目の読み筋「▲２六歩(27)△３四歩(33)…」(KIF・KI2・CSA のどれでも)
+      floodgate  「'** 24 -3334FU …」(指した側の探索の値。先手から見た値。読み筋は次の手から)
+    指した手の探索の値は「対局時の評価値」として持ち、psv / hcpe / hcpe3 / pack に書くときは、局面の評価値 (ShogiGUI の
+    解析など) がない局面に限り、指した後の局面の評価値として使う。
   - 他のソフトの KIF / KI2 のコメントにある「評価値 123」は、--comment-score black|mover を付けたときだけ評価値として読む
-    (コメントとしてはいつも残す)。CSA の「'** 123」(floodgate) はいつも評価値として読む (--drop-scores で読まない)。
+    (コメントとしてはいつも残す)。
   - 読んだ対局の終局の表記 (「まで…先手の勝ち」・%TORYO など) と、最後の局面から分かる勝敗が食い違う対局は、
     最後に「勝敗の食い違い」として数と例を表示する。
+  - 最後の局面が詰んでいれば、終局理由を「詰み」とする (ShogiGUI・将棋所・floodgate は詰まされた側の「投了」・%TORYO と
+    書くので、どの形式から読んでも同じになるように)。勝敗の書いていない棋譜 (sfen など) でも、詰んでいれば詰まされた側の
+    負けとする。書くときは ShogiGUI・floodgate と同じく、詰みも「投了」・%TORYO (summary は toryo) と書く。
+  - sfen の最後の「resign」「win」「draw」(ShogiGUI の sfen) は終局として読む。
+  - 書く形: KIF / KI2 は ShogiGUI と同じ (CRLF。KIFU / KI2U は BOM と「#KIF version=2.0 encoding=UTF-8」の行から始める。
+    KI2 の平手は手合割の行を書かない。KI2 の「同」は「同　歩」「同銀引」「同成桂」のように書く。「不成」は書かない)。
+    CSA は floodgate と同じ (V2、LF、平手でも P1〜P9、指し手ごとに T の行、終局の局面のコメント、
+    「'summary:…」、終了日時は最後に「'$END_TIME:」)。%ILLEGAL_MOVE は CSA の規格どおり手番側の負けとして読み書きする。
   - KIF / KI2 の変化 (分岐) は本譜だけを読む。
   - 「( 0:00/00:00:00)」だけの KIF の消費時間は、消費時間なしとして読む (消費時間のない対局を KIF に書くとこうなるため)。
   - psv / hcpe / hcpe3 の評価値がすべて 0 の対局 (旧 kifu_to_psv.py・--drop-scores で作ったもの) は、評価値なしとして読む
@@ -147,8 +167,8 @@ PACK_REASON_NAME = {v: k for k, v in PACK_REASON.items()}
 
 # 形式 → (拡張子, 文字コード (None なら --encoding), 1 局 1 ファイルか)
 FORMATS = {
-    "kif": (".kif", None, True), "kifu": (".kifu", "utf-8", True), "ki2": (".ki2", None, True),
-    "ki2u": (".ki2u", "utf-8", True), "csa": (".csa", None, True), "sfen": (".sfen", "utf-8", False),
+    "kif": (".kif", None, True), "kifu": (".kifu", "utf-8-sig", True), "ki2": (".ki2", None, True),
+    "ki2u": (".ki2u", "utf-8-sig", True), "csa": (".csa", None, True), "sfen": (".sfen", "utf-8", False),
     "psv": (".psv", None, False), "hcpe": (".hcpe", None, False), "hcpe3": (".hcpe3", None, False),
     "pack": (".pack", None, False), "kifujsonl": (".jsonl", "utf-8", False),
 }
@@ -227,6 +247,8 @@ class KGame:
     rates: list[float | None] = field(default_factory=lambda: [None, None])  # floodgate のレーティング (CSA)
     conflict: bool = False  # 結果の行 (まで…) と終局の指し手の勝敗が食い違った (終局の指し手を使った)
     broken: str | None = None  # psv / hcpe で、壊れた対局の一部 (局面の抜け・非合法手・勝敗の食い違い)
+    engines: list[tuple[int, str]] = field(default_factory=list)  # ShogiGUI の「**Engines 0 名前」(解析のエンジン)
+    pre_comments: list[str] = field(default_factory=list)  # CSA の局面より前のコメント (floodgate の 'Max_Moves など)
 
     @property
     def start_ply(self) -> int:
@@ -282,6 +304,7 @@ NOTE_TEXT = {
     "in_variation": "変化 (分岐) を読まなかった",
     "in_no_result": "勝敗の書いていない対局",
     "in_comment_score": "コメントの評価値を評価値として読んだ局面 (--comment-score)",
+    "in_mate_set": "勝敗の書いていない対局で、最後の局面が詰んでいるので詰まされた側の負け (詰み) とした",
     "in_zero_scores": "評価値がすべて 0 なので、評価値のない対局とみなした (kifu_to_psv.py --score zero など)",
     # 書くとき
     "unknown_skip": "勝敗が分からないので書かなかった対局 (--unknown-result draw で引き分けとして書く)",
@@ -311,6 +334,10 @@ NOTE_TEXT = {
     "times_empty": "消費時間がないので 0 にした対局",
     "comments_lost": "コメントが消えた対局",
     "extra_lost": "yo_selfplay の解析値 (対局時・解析ごとの評価値など) が消えた対局",
+    "engine_lost": "読み筋・対局時の評価値などのエンジンの情報が消えた対局",
+    "engine_info_lost": "対局時の探索の深さ・ノード数・時間が消えた対局 (CSA の「'**」は評価値と読み筋だけ)",
+    "play_as_score": "局面の評価値がないので、対局時の評価値 (floodgate の「'**」・将棋所の評価値など) を指した後の"
+                     "局面の評価値にした局面",
     "cand_lost": "hcpe3 の候補手と訪問回数が消えた対局",
     "cand_set": "候補手がないので、指した手 1 つ (訪問回数 1) を候補手にした対局",
     "final_lost": "指し手のない最後の局面 (投了の局面など) の評価値が消えた対局",
@@ -330,7 +357,8 @@ class Report:
         out = []
         for where in dict.fromkeys(w for w, _ in self.counts):
             items = [(k, n) for (w, k), n in self.counts.items() if w == where]
-            unit = lambda k: "局面" if k.startswith(("score", "minply")) or k in ("in_result_mismatch", "in_comment_score") \
+            unit = lambda k: "局面" if k.startswith(("score", "minply")) or k in ("in_result_mismatch", "in_comment_score",
+                                                                            "play_as_score") \
                 else "局"
             head = "入力" if where == "in" else f"→ {where}"
             out.append(f"  {head}:")
@@ -365,7 +393,7 @@ def usi_score_value(s: str | None) -> int | None:
 def value_usi(v: int) -> str:
     """PSV の尺度の値を USI の評価値にする (手番側視点)。"""
     if abs(v) >= VALUE_MATE_IN_MAX_PLY:
-        return f"mate {'-' if v < 0 else '+'}{VALUE_MATE - abs(v)}"
+        return f"mate {'-' if v < 0 else ''}{VALUE_MATE - abs(v)}"  # USI と同じく、正の手数に + は付けない
     return f"cp {v}"
 
 
@@ -408,6 +436,145 @@ def kif_text_usi(m: re.Match, turn: int) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# エンジンの情報 (ShogiGUI の「**対局」「**解析」、将棋所の評価値と読み筋、floodgate の「'** 値 読み筋」)
+#   extra[k]["play"]       局面 k で k + 1 手目を選んだ探索の評価値 (局面 k の手番側から見た USI の評価値)
+#   extra[k]["play_info"]  その探索の読み筋 (k + 1 手目から)・深さ・ノード数・時間
+#   extra[k]["ana"]        局面 k の解析 (ShogiGUI の「**解析」) の一覧。候補1 の評価値は scores[k] にも入れる
+#   読み筋は、読んだときは表記のまま ("pv_raw": [表記, 文字列]) 持ち、KIF・CSA・JSONL に書くときに USI の指し手の
+#   一覧 ("pv") にする (resolve_pvs。psv などに書くだけなら読み筋を読み解かないので速い)
+# ---------------------------------------------------------------------------
+
+RE_ENGINE = re.compile(r"^\*(解析|対局)(?:[ \t]+(\d+))?[ \t]*(○)?[ \t]*(?:候補(\d+))?")
+RE_INFO_TIME = re.compile(r"時間\s+(\d+):(\d+)(?:\.(\d+))?")
+RE_INFO_DEPTH = re.compile(r"深さ\s+(\S+)")
+RE_INFO_NODES = re.compile(r"ノード数\s+(\d+)")
+RE_INFO_PV = re.compile(r"読み筋\s?(.*)$")
+# 将棋所のコメント: 1 行目が評価値 (指した側から見た値。「++」は下限値、「--」は上限値)、2 行目が読み筋 (その手から)
+RE_DOKORO_VALUE = re.compile(r"^([+-]?\d+)(\+\+|--)?$")
+RE_DOKORO_MATE = re.compile(r"^([+-])Mate:(\d*)$")
+PV_MARKS = ("▲", "☗", "△", "☖", "▽")
+
+
+def parse_engine_line(text: str, turn: int) -> dict | None:
+    """「*解析 0 ○ 候補1 時間 00:01.0 深さ 22/43 ノード数 1012738 評価値 42 読み筋 ▲２六歩(27) ...」(KIF の「**」の行の
+    * を 1 つ除いたもの) を辞書にする。評価値 (先手から見た値) は、手番 turn から見た USI の評価値にする。"""
+    m = RE_ENGINE.match(text)
+    sm = RE_KIF_SCORE.search(text.split("読み筋", 1)[0])
+    if not m or not sm or (score := kif_text_usi(sm, turn)) is None:
+        return None
+    info: dict = {"kind": m.group(1), "engine": int(m.group(2)) if m.group(2) else 0, "match": bool(m.group(3)),
+                  "multipv": int(m.group(4)) if m.group(4) else 1, "score": score}
+    if (t := RE_INFO_TIME.search(text)) is not None:
+        info["time_ms"] = (int(t.group(1)) * 60 + int(t.group(2))) * 1000 + int((t.group(3) or "").ljust(3, "0")[:3])
+    if (d := RE_INFO_DEPTH.search(text)) is not None:
+        info["depth"] = d.group(1)
+    if (n := RE_INFO_NODES.search(text)) is not None:
+        info["nodes"] = int(n.group(1))
+    if (pv := RE_INFO_PV.search(text)) is not None and pv.group(1).strip():
+        pvt = pv.group(1).strip()
+        info["pv_raw"] = ["csa" if pvt[0] in "+-" else "kif", pvt]
+    return info
+
+
+def info_meaningful(info: dict) -> bool:
+    """対局の行に、作り直せない情報 (深さ・ノード数・時間・その手より先の読み筋) があるか。"""
+    pv = (info.get("pv_raw") or ["", ""])[1]
+    return bool(info.get("time_ms") or info.get("nodes") or info.get("depth") not in (None, "0")
+                or sum(pv.count(c) for c in PV_MARKS) > 1 or info.get("pv") and len(info["pv"]) > 1)
+
+
+def dokoro_usi(text: str) -> tuple[str, bool] | None:
+    """将棋所の評価値の行を (指した側から見た USI の評価値, 評価値の行に違いないか) にする。"""
+    if (m := RE_DOKORO_MATE.match(text)) is not None:
+        return f"mate {'-' if m.group(1) == '-' else ''}{m.group(2) or ('' if m.group(1) == '-' else '+')}", True
+    if (m := RE_DOKORO_VALUE.match(text)) is not None:
+        bound = {"++": " lowerbound", "--": " upperbound"}.get(m.group(2) or "", "")
+        return f"cp {int(m.group(1))}{bound}", bool(bound)
+    return None
+
+
+RE_PV_KIF = re.compile(r"([▲△▽☗☖])(?:(?:" + r"([1-9１-９])([1-9１-９一二三四五六七八九])" + r"|同[\s　]*)"
+                       + r"(成香|成桂|成銀|[歩香桂銀金角飛玉王と杏圭全馬竜龍])(不成|生|成|打)?(?:\((\d)(\d)\))?"
+                       + r"|(投了|詰み|入玉勝ち|宣言勝ち|切れ負け|反則負け|千日手|持将棋|中断))")
+RE_PV_END = re.compile(r"^[▲△▽☗☖](投了|詰み|入玉勝ち|宣言勝ち|切れ負け|反則負け|千日手|持将棋|中断)")
+PV_TERMINAL = {"投了": "resign", "詰み": "resign", "切れ負け": "resign", "反則負け": "resign", "入玉勝ち": "win",
+               "宣言勝ち": "win", "%TORYO": "resign", "%KACHI": "win"}
+
+
+def parse_pv(board, kind: str, text: str, last_to) -> list[str]:
+    """読み筋 (KIF の「▲２六歩(27) △同　歩(23)」・将棋所の「▲２六歩(27)△同歩(23)」・CSA の「+2726FU -2324FU」) を
+    board (書き換えてよい盤面) から USI の指し手の一覧にする。読めない手があればその手の前まで。"""
+    out: list[str] = []
+    try:
+        if kind == "csa":
+            for tok in text.split():
+                if tok in PV_TERMINAL:
+                    out.append(PV_TERMINAL[tok])
+                    break
+                mv = csa_move_parse(board, tok)
+                out.append(cshogi.move_to_usi(mv))
+                board.push(mv)
+            return out
+        for t in RE_PV_KIF.finditer(text):
+            if t.group(8):
+                if t.group(8) in PV_TERMINAL:
+                    out.append(PV_TERMINAL[t.group(8)])
+                break
+            if (t.group(1) in ("▲", "☗")) != (board.turn == BLACK):
+                break
+            to = (ZEN_DIGIT[t.group(2)], KAN_DIGIT[t.group(3)]) if t.group(2) else None
+            if t.group(6):
+                mv = kif_move(board, to, last_to, t.group(4), t.group(5), (int(t.group(6)), int(t.group(7))))
+            else:
+                mv = ki2_move_parse(board, to, last_to, t.group(4), "", t.group(5))
+            out.append(cshogi.move_to_usi(mv))
+            board.push(mv)
+            last_to = (cshogi.move_to(mv) // 9 + 1, cshogi.move_to(mv) % 9 + 1)
+    except KifuError:
+        pass
+    return out
+
+
+def engine_infos(ex: dict | None) -> list[dict]:
+    if not ex:
+        return []
+    return ([ex["play_info"]] if ex.get("play_info") else []) + list(ex.get("ana") or [])
+
+
+def resolve_pvs(g: KGame) -> None:
+    """表記のままの読み筋 (pv_raw) を USI の指し手の一覧 (pv) にする。"""
+    if not any("pv_raw" in i for ex in g.extra.values() for i in engine_infos(ex)):
+        return
+    board = cshogi.Board(g.sfen)
+    last_to = None
+    n = len(g.moves)
+    for k in range(n + 1):
+        for info in engine_infos(g.extra.get(k)):
+            if "pv_raw" not in info:
+                continue
+            kind, text = info.pop("pv_raw")
+            orig = kind
+            b = board.copy()
+            lt = last_to
+            pv: list[str] = []
+            if kind == "csa_next":  # floodgate の読み筋は指した手の次の手から
+                kind = "csa"
+                if k < n:
+                    m = b.move_from_usi(g.moves[k])
+                    b.push(m)
+                    pv.append(g.moves[k])
+            parsed = parse_pv(b, kind, text, lt)
+            info["pv"] = pv + parsed
+            n_tok = len(text.split()) if kind == "csa" else len(RE_PV_KIF.findall(text))
+            if len(parsed) < n_tok:  # 読めない手 (エンジンの読み筋の誤りなど) がある: 同じ表記に書くときは元のまま書く
+                info["pv_text"] = [orig, text]
+        if k < n:
+            m = board.move_from_usi(g.moves[k])
+            last_to = (cshogi.move_to(m) // 9 + 1, cshogi.move_to(m) % 9 + 1)
+            board.push(m)
+
+
+# ---------------------------------------------------------------------------
 # KIF / KI2 / CSA を読む (kifu_to_psv.py と同じ読み方に、ヘッダ・コメント・消費時間を足したもの)
 # ---------------------------------------------------------------------------
 
@@ -438,7 +605,7 @@ RE_KIF_MOVE_BODY = re.compile(r"^(?:" + _SQ + r"|同[\s　]*)" + _PIECE + r"(不
 RE_KI2_MOVE = re.compile(r"([▲△▽☗☖])(?:" + _SQ + r"|同[\s　]*)" + _PIECE + r"([右左直上引寄行入]*)(不成|生|成|打)?")
 RE_RESULT = re.compile(r"まで、?\s*(\d+)\s*手(?:目)?で(.*)")
 RE_EVAL = re.compile(r"評価値[\s　=:：]*([+\-−－]?\d+)(?!\d)")
-RE_CSA_EVAL = re.compile(r"^'\*\*\s*([+\-]?\d+)(?:\s|$)")
+RE_CSA_EVAL = re.compile(r"^'\*\*\s*([+\-]?\d+)(?:\s+(.*))?$")
 RE_CSA_MOVE = re.compile(r"^([+-])(\d\d)(\d\d)([A-Z]{2})$")
 RE_HEADER = re.compile(r"^([^：:\s|][^：]*?)[：:](.*)$")
 # kifujsonl_to_kif.py / 本スクリプトが書く行
@@ -458,7 +625,8 @@ KIF_SPECIAL = {
 }
 CSA_SPECIAL = {
     "%TORYO": ("other", "resign"), "%TSUMI": ("other", "mate"), "%TIME_UP": ("other", "time_loss"),
-    "%ILLEGAL_MOVE": ("stm", "illegal"), "%KACHI": ("stm", "declaration"), "%SENNICHITE": ("draw", "repetition"),
+    # %ILLEGAL_MOVE は CSA の規格で「手番側の指し手が反則で、手番側の負け」
+    "%ILLEGAL_MOVE": ("other", "illegal"), "%KACHI": ("stm", "declaration"), "%SENNICHITE": ("draw", "repetition"),
     "%JISHOGI": ("draw", "jishogi"), "%HIKIWAKE": ("draw", "draw"), "%MAX_MOVES": ("draw", "max_moves"),
     "%CHUDAN": (None, "abort"), "%MATTA": (None, "abort"), "%FUZUMI": (None, "abort"), "%ERROR": (None, "abort"),
 }
@@ -832,25 +1000,59 @@ def split_kif_games(lines: list[str]) -> list[list[str]]:
 
 
 class CommentReader:
-    """KIF / KI2 / CSA のコメント行を、評価値 (本スクリプト・kifujsonl_to_kif.py・ShogiGUI の解析の行) と
-    ふつうのコメントに分ける。"""
+    """KIF / KI2 / CSA のコメント行を、評価値・エンジンの情報 (本スクリプト・kifujsonl_to_kif.py・ShogiGUI の
+    「**対局」「**解析」・将棋所の評価値と読み筋・floodgate の「'**」) とふつうのコメントに分ける。"""
 
     def __init__(self, g: KGame, comment_score: str | None, rep: Report) -> None:
         self.g = g
         self.comment_score = comment_score
         self.rep = rep
-        self.analyses: dict[int, dict[int, str]] = collections.defaultdict(dict)  # 局面 → {解析回数: USI}
+        self.ana: dict[int, list[dict]] = collections.defaultdict(list)  # 局面 → 解析の行の情報
         self.adopted: set[int] = set()
-        self.csa_star: dict[int, int] = {}  # CSA の「'** 値」(局面 k の前の手の後の行)
+        self.csa_star: dict[int, tuple[int, str | None, int]] = {}  # 局面 k → (「'** 値」, 読み筋, 指した側)
+        self.n_after: collections.Counter = collections.Counter()  # (局面, 終局の後か) → それまでのコメントの行数
+        self.pending: tuple | None = None  # 将棋所の評価値かもしれない行 (次の行が読み筋なら評価値)
+        self.star_black = False  # 「'*対局の評価値は先手視点」の行があった (本スクリプトが書いた yo_selfplay の CSA)
 
     def add(self, k: int, text: str, turn: int, end: bool = False) -> None:
         """局面 k (手番 turn) の後に書かれたコメント 1 行 (先頭の * や ' は除いたもの)。"""
+        if self.pending is not None:
+            pk, ptext, pusi, strong, pend = self.pending
+            self.pending = None
+            if pk == k and not end and text.startswith(PV_MARKS[2:] if turn == BLACK else PV_MARKS[:2]):
+                self._dokoro(pk, pusi, text)  # 読み筋は指した側 (局面 k の手番でない側) の印から始まる
+                return
+            if strong:
+                self._dokoro(pk, pusi, None)
+            else:
+                self.g.comments.setdefault(pk, []).append(ptext)
+        self.n_after[(k, end)] += 1
+        if k > 0 and not end and self.n_after[(k, end)] == 1 and (d := dokoro_usi(text)) is not None:
+            self.pending = (k, text, d[0], d[1], end)
+            return
+        self._add(k, text, turn, end)
+
+    def _dokoro(self, k: int, usi: str, pv: str | None) -> None:
+        """将棋所の評価値 (k 手目を指した側から見た値) と読み筋 (k 手目から) を、局面 k - 1 の対局時の値にする。"""
+        ex = self.g.extra.setdefault(k - 1, {})
+        ex["play"] = usi
+        if pv:
+            ex["play_info"] = {"pv_raw": ["kif", pv]}
+
+    def _add(self, k: int, text: str, turn: int, end: bool) -> None:
         g = self.g
+        if text == STAR_BLACK_MARK[1:]:
+            self.star_black = True
+            return
         if text.lstrip("*").startswith("Engines ") or RE_GEN_GAME.match(text):
             m = RE_GEN_GAME.match(text)
             if m and g.game_no is None:
                 g.game_no = int(m.group(1))
-            return  # 書くときに作り直す行
+            elif text.lstrip("*").startswith("Engines "):
+                idx, _, name = text.lstrip("*")[len("Engines "):].partition(" ")
+                if idx.isdigit():
+                    g.engines.append((int(idx), name))
+            return
         if (m := RE_ADOPT.match(text)) is not None:
             v = int(m.group(1))
             g.scores[k] = -v if turn == WHITE else v
@@ -869,18 +1071,24 @@ class CommentReader:
                 ex["from"] = "mate_conflict"
             self.adopted.add(k)
             return
-        if (m := RE_ANALYSIS.match(text)) is not None:
-            sm = RE_KIF_SCORE.search(text)
-            if sm and (u := kif_text_usi(sm, turn)) is not None:
-                self.analyses[k][int(m.group(1))] = u
-                return
+        if RE_ANALYSIS.match(text) and (info := parse_engine_line(text, turn)) is not None:
+            info.pop("kind")
+            self.ana[k].append(info)
+            return
         if RE_PLAY.match(text):
-            sm = RE_KIF_SCORE.search(text)
-            # 対局時の評価値は指した側 (1 手前の局面の手番) の値。終局の行の後なら最後の局面の手番の値
-            kk = k if end else k - 1
-            pturn = turn if end else 1 - turn
-            if sm and kk >= 0 and (u := kif_text_usi(sm, pturn)) is not None:
-                g.extra.setdefault(kk, {})["play"] = u
+            # 対局時の評価値は指した側 (1 手前の局面の手番) の値。終局の行の後 (KI2 では読み筋が「▲投了」の行) なら、
+            # 最後の局面の手番の値
+            pvm = RE_INFO_PV.search(text)
+            last = end or bool(pvm and RE_PV_END.match(pvm.group(1).strip()))
+            kk = k if last else k - 1
+            pturn = turn if last else 1 - turn
+            info = parse_engine_line(text, pturn)
+            if info is not None and kk >= 0 and info["multipv"] == 1:
+                ex = g.extra.setdefault(kk, {})
+                ex["play"] = info.pop("score")
+                if info_meaningful(info):
+                    ex["play_info"] = {key: v for key, v in info.items()
+                                       if key in ("time_ms", "depth", "nodes", "pv_raw")}
                 return
         if self.comment_score and k > 0 and k not in g.scores and (m := RE_EVAL.search(text)):
             c = int(m.group(1).replace("−", "-").replace("－", "-"))
@@ -892,21 +1100,40 @@ class CommentReader:
             self.rep.add("in", "in_comment_score")
         (g.end_comments if end else g.comments.setdefault(k, [])).append(text)
 
+    def flush(self) -> None:
+        if self.pending is not None:
+            pk, ptext, pusi, strong, _ = self.pending
+            self.pending = None
+            if strong:
+                self._dokoro(pk, pusi, None)
+            else:
+                self.g.comments.setdefault(pk, []).append(ptext)
+
     def finish(self) -> None:
-        """解析の行を評価値と解析値にする: 採用の行があれば解析値、なければ 1 回目の解析を評価値にする。
-        CSA の「'** 値」は、採用の行がある棋譜 (yo_selfplay の解析値を書いたもの) では対局時の評価値 (指した側から見た、
-        指す前の局面の値)、そうでなければ floodgate と同じく、指した後の局面の評価値 (指した側から見た値) とする。"""
+        """解析の行を評価値と解析値にする: 採用の行があれば解析値、なければ候補1 の解析を評価値にする。
+        CSA の「'** 値 読み筋」は floodgate と同じく、指した側の探索の評価値 (先手から見た値) と読み筋 (次の手から) とし、
+        対局時の評価値 (1 手前の局面の値) にする。"""
+        self.flush()
         g = self.g
-        for k, v in self.csa_star.items():
-            if self.adopted:
-                g.extra.setdefault(k - 1, {})["play"] = f"cp {v}"
-            elif k not in g.scores:
-                g.scores[k] = clamp16(-v)
-        for k, by_pass in self.analyses.items():
+        # 採用の行がある (yo_selfplay の解析値を書いた) CSA で、先手視点の印がないもの (以前の kifujsonl_to_kif.py・
+        # 本スクリプトが書いたもの) の「'**」は、指した側から見た値
+        mover_view = bool(self.adopted) and not self.star_black
+        for k, (v, pv, mover) in self.csa_star.items():
+            if not mover_view and mover == WHITE:
+                v = -v
+            ex = g.extra.setdefault(k - 1, {})
+            ex["play"] = value_usi(v) if VALUE_MATE_IN_MAX_PLY <= abs(v) <= VALUE_MATE else f"cp {v}"
+            if pv:
+                ex["play_info"] = {"pv_raw": ["csa_next", pv]}
+        for k, infos in self.ana.items():
+            ex = g.extra.setdefault(k, {})
             if k in self.adopted:
-                n = max(by_pass) + 1
-                g.extra.setdefault(k, {})["analyses"] = [by_pass.get(i) for i in range(n)]
-            elif k not in g.scores and 0 in by_pass and (v := usi_score_value(by_pass[0])) is not None:
+                by_pass = {i["engine"]: i["score"] for i in infos}
+                ex["analyses"] = [by_pass.get(i) for i in range(max(by_pass) + 1)]
+                continue
+            ex["ana"] = infos
+            best = min((i for i in infos if i["multipv"] == 1), key=lambda i: i["engine"], default=None)
+            if k not in g.scores and best is not None and (v := usi_score_value(best["score"])) is not None:
                 g.scores[k] = clamp16(v)
 
 
@@ -1020,6 +1247,7 @@ def parse_kif(text: str, source: str, cfg: argparse.Namespace, rep: Report) -> l
             cr.finish()
             if g.times and not any(g.times.values()):  # 「( 0:00/00:00:00)」だけなら消費時間はないものとする
                 g.times.clear()
+            settle_mate(g, rep, board)
         except KifuError as e:
             g.error, g.moves = str(e), []
         out.append(g)
@@ -1075,8 +1303,7 @@ def parse_ki2(text: str, source: str, cfg: argparse.Namespace, rep: Report) -> l
                     if special is not None:
                         set_winner_rel(g, *KIF_SPECIAL[special], board.turn)
                         ended = True
-            if g.reason == "resign" and g.winner != board.turn and board.is_game_over():
-                g.reason = "mate"  # KI2 の「まで…」の行では詰みと投了を区別しないので、最後の局面で決める
+            settle_mate(g, rep, board)  # KI2 の「まで…」の行では詰みと投了を区別しないので、最後の局面で決める
             cr.finish()
         except KifuError as e:
             g.error, g.moves = str(e), []
@@ -1085,6 +1312,7 @@ def parse_ki2(text: str, source: str, cfg: argparse.Namespace, rep: Report) -> l
 
 
 RE_RATE = re.compile(r"^(black|white)_rate:(?:.*):([\d.]+)\s*$")
+RE_CSA_FINAL_POS = re.compile(r"^'(P[1-9+\-].*|[+-])$")
 
 
 def read_rate(g: KGame, comment: str) -> None:
@@ -1112,6 +1340,7 @@ def parse_csa(text: str, source: str, cfg: argparse.Namespace, rep: Report) -> l
         try:
             pos_lines: list[str] = []
             head_comments: list[str] = []
+            pre_comments: list[str] = []
             i = 0
             while i < len(lines):
                 ln = lines[i]
@@ -1131,16 +1360,18 @@ def parse_csa(text: str, source: str, cfg: argparse.Namespace, rep: Report) -> l
                 elif ln[0] in "+-%" and len(ln) > 1:
                     break
                 elif ln.startswith("'"):
-                    head_comments.append(ln[1:])
+                    (head_comments if pos_lines else pre_comments).append(ln[1:])
                     read_rate(g, ln[1:])
                 i += 1
             g.sfen = parse_csa_position(pos_lines)
             board = cshogi.Board(g.sfen)
             cr = CommentReader(g, cfg.comment_score, rep)
-            for c in head_comments:
+            for c in pre_comments + head_comments:
                 m = RE_HEADER.match(c)
                 if m and m.group(1).strip() in KIF_HEADER_KEYS and "：" in c:
                     g.headers.append((m.group(1).strip(), m.group(2).strip()))
+                elif c in pre_comments:
+                    g.pre_comments.append(c)
                 else:
                     cr.add(0, c, board.turn)
             ended = False
@@ -1152,9 +1383,15 @@ def parse_csa(text: str, source: str, cfg: argparse.Namespace, rep: Report) -> l
                     if ln.startswith("'summary:"):
                         apply_csa_summary(g, ln)
                         continue
+                    if ended and RE_CSA_FINAL_POS.match(ln):
+                        continue  # floodgate の終局の局面 (書くときに作り直す)
+                    if ended and c.startswith("$END_TIME:"):
+                        if not any(key == "終了日時" for key, _ in g.headers):
+                            g.headers.append(("終了日時", c[len("$END_TIME:"):]))
+                        continue
                     m = RE_CSA_EVAL.match(ln)
                     if m and k > 0 and not ended and k not in cr.csa_star:
-                        cr.csa_star[k] = int(m.group(1))  # 意味は cr.finish で決める
+                        cr.csa_star[k] = (int(m.group(1)), (m.group(2) or "").strip() or None, 1 - board.turn)
                         continue
                     if k == 0 and not ended and (mh := RE_HEADER.match(c)) and "：" in c \
                             and mh.group(1).strip() in KIF_HEADER_KEYS:
@@ -1200,6 +1437,7 @@ def parse_csa(text: str, source: str, cfg: argparse.Namespace, rep: Report) -> l
                     g.moves.append(cshogi.move_to_usi(mv))
                     board.push(mv)
             cr.finish()
+            settle_mate(g, rep, board)
         except KifuError as e:
             g.error, g.moves = str(e), []
         out.append(g)
@@ -1247,6 +1485,33 @@ def check_moves(g: KGame, rep: Report) -> None:
         board.push(m)
 
 
+# sfen の最後の終局の語 (ShogiGUI は「... resign」のように書く) → (勝つ側 (stm: 手番側 / other: 手番でない側), 終局理由)
+SFEN_TERMINAL = {"resign": ("other", "resign"), "win": ("stm", "declaration"), "draw": ("draw", "draw"),
+                 "rep_draw": ("draw", "repetition"), "timeout": ("other", "time_loss")}
+
+
+def settle_mate(g: KGame, rep: Report, board=None) -> None:
+    """最後の局面が詰んでいれば、終局理由を「詰み」にする。ShogiGUI・将棋所・floodgate は、詰まされた側の
+    投了 (「投了」「%TORYO」) と書くことが多いので、どの形式から読んでも同じ終局理由になるようにする。
+    勝敗が書いていなくても (sfen・中断した棋譜)、詰んでいれば詰まされた側の負けとする。"""
+    if g.error is not None or g.result == "draw" or not g.moves:
+        return
+    if g.result != "unknown" and g.reason not in ("resign", "unknown", "mate"):
+        return
+    if board is None:  # 最後の局面 (読んだときの盤面がなければ作り直す)
+        board = cshogi.Board(g.sfen)
+        for u in g.moves:
+            board.push_usi(u)
+    if not board.is_game_over():
+        return
+    winner = 1 - board.turn
+    if g.result == "unknown":
+        set_result(g, winner, "mate")
+        rep.add("in", "in_mate_set")
+    elif g.winner == winner:
+        g.reason = "mate"
+
+
 def read_sfen(path: Path, cfg: argparse.Namespace, rep: Report) -> Iterator[KGame]:
     with open(path, encoding="utf-8-sig", errors="replace") as f:
         n = 0
@@ -1267,8 +1532,16 @@ def read_sfen(path: Path, cfg: argparse.Namespace, rep: Report) -> Iterator[KGam
                 g.moves = []
                 yield g
                 continue
+            term = g.moves.pop() if g.moves and g.moves[-1] in SFEN_TERMINAL else None
             check_moves(g, rep)
-            rep.add("in", "in_no_result")
+            if term is not None and g.error is None:
+                board = cshogi.Board(g.sfen)
+                for u in g.moves:
+                    board.push_usi(u)
+                set_winner_rel(g, *SFEN_TERMINAL[term], board.turn)
+            settle_mate(g, rep)
+            if g.result == "unknown":
+                rep.add("in", "in_no_result")
             yield g
 
 
@@ -1317,6 +1590,8 @@ def read_kifujsonl(path: Path, cfg: argparse.Namespace, rep: Report) -> Iterator
             if d.get("time_control") and not any(k == "持ち時間" for k, _ in g.headers):
                 g.headers.append(("持ち時間", d["time_control"]))
             g.end_comments = list(d.get("end_comments", []))
+            g.engines = [(int(i), str(name)) for i, name in d.get("engines", [])]
+            g.pre_comments = list(d.get("pre_comments", []))
             g.opponent = int(d.get("opponent", 0))
             if d.get("comments0"):
                 g.comments[0] = list(d["comments0"])
@@ -1663,6 +1938,15 @@ class KifBoard:
         self.ply = int(toks[3]) if len(toks) > 3 else 1
         self.last_to: tuple[int, int] | None = None
 
+    def clone(self) -> "KifBoard":
+        c = KifBoard.__new__(KifBoard)
+        c.board = dict(self.board)
+        c.turn = self.turn
+        c.hands = [dict(h) for h in self.hands]
+        c.ply = self.ply
+        c.last_to = self.last_to
+        return c
+
     def kif_move(self, usi: str) -> str:
         to = (int(usi[2]), ord(usi[3]) - ord("a") + 1)
         dest = "同　" if to == self.last_to else ZEN[to[0]] + KAN[to[1]]
@@ -1680,6 +1964,7 @@ class KifBoard:
                 cpt = captured[1]
                 self.hands[self.turn][cpt - PROMOTE if cpt > KING else cpt] += 1
             self.board[to] = (color, pt + PROMOTE if promote else pt)
+            # ShogiGUI と同じく「不成」は書かない (KIF は移動元があるので区別できる)
             text = f"{dest}{MOVE_NAME[pt]}{'成' if promote else ''}({frm[0]}{frm[1]})"
         self.last_to = to
         self.turn ^= 1
@@ -1695,9 +1980,8 @@ class KifBoard:
         pt = self.board[frm][1] + (PROMOTE if usi.endswith("+") else 0)
         return f"{sign}{frm[0]}{frm[1]}{to[0]}{to[1]}{CSA_NAME[pt]}"
 
-    def csa_position(self) -> list[str]:
-        if self.is_hirate():
-            return ["PI", "+"]
+    def csa_position(self, alpha_hands: bool = False) -> list[str]:
+        """floodgate と同じく、平手でも P1〜P9 で書く。alpha_hands: 持ち駒を FU GI HI … の順に (floodgate の終局図)。"""
         lines = []
         for r in range(1, 10):
             row = ""
@@ -1705,8 +1989,9 @@ class KifBoard:
                 pc = self.board.get((f, r))
                 row += " * " if pc is None else ("+" if pc[0] == BLACK else "-") + CSA_NAME[pc[1]]
             lines.append(f"P{r}{row}")
+        order = sorted(HAND_ORDER, key=lambda pt: CSA_NAME[pt]) if alpha_hands else HAND_ORDER
         for c, sign in ((BLACK, "+"), (WHITE, "-")):
-            items = "".join(f"00{CSA_NAME[pt]}" * n for pt in HAND_ORDER if (n := self.hands[c][pt]))
+            items = "".join(f"00{CSA_NAME[pt]}" * n for pt in order if (n := self.hands[c][pt]))
             if items:
                 lines.append(f"P{sign}{items}")
         lines.append("+" if self.turn == BLACK else "-")
@@ -1739,14 +2024,14 @@ def ki2_text(cboard, m: int, last_to: int | None) -> str:
     cs = cshogi
     to = cs.move_to(m)
     f, r = to // 9 + 1, to % 9 + 1
-    dest = "同　" if last_to == to else ZEN[f] + KAN[r]
+    dest = "同" if last_to == to else ZEN[f] + KAN[r]
     mark = MARK[cboard.turn]
     legal = list(cboard.legal_moves)
     if cs.move_is_drop(m):
         pt = CS_HAND_TYPE[cs.move_drop_hand_piece(m)]
         board_can = any(not cs.move_is_drop(x) and cs.move_to(x) == to
                         and CS_TYPE[cboard.piece(cs.move_from(x)) & 15] == pt for x in legal)
-        return mark + dest + MOVE_NAME[pt] + ("打" if board_can else "")
+        return ki2_join(mark, dest, MOVE_NAME[pt] + ("打" if board_can else ""))
     frm = cs.move_from(m)
     pt = CS_TYPE[cboard.piece(frm) & 15]
     promo = cs.move_is_promotion(m)
@@ -1783,7 +2068,12 @@ def ki2_text(cboard, m: int, last_to: int | None) -> str:
             mods = ("右" if fl(m) == right(fs_v) else "左") + vert(m)
         else:
             raise KifuError(f"KI2 で区別できない指し手です ({cs.move_to_usi(m)})")
-    return mark + dest + MOVE_NAME[pt] + mods + suffix
+    return ki2_join(mark, dest, MOVE_NAME[pt] + mods + suffix)
+
+
+def ki2_join(mark: str, dest: str, rest: str) -> str:
+    """ShogiGUI と同じく、「同」の後ろが 1 文字なら全角の空白を入れる (「同　歩」「同銀引」「同成桂」「同飛成」)。"""
+    return mark + dest + ("　" if dest == "同" and len(rest) == 1 else "") + rest
 
 
 def kif_time(ms: int | None, total_ms: int) -> str:
@@ -1801,7 +2091,8 @@ def end_info(g: KGame, last: int, turn: int) -> tuple[str, str]:
     table = {
         "resign": ("投了", f"まで{last}手で{win_side}の勝ち"),
         "declaration": ("入玉勝ち", f"まで{last}手で入玉宣言により{win_side}の勝ち"),
-        "mate": ("詰み", f"まで{last}手で{win_side}の勝ち"),
+        # 詰み: ShogiGUI・floodgate と同じく、詰まされた側の投了として書く
+        "mate": ("投了", f"まで{last}手で{win_side}の勝ち"),
         "perpetual_check": ("千日手", f"まで{last}手で連続王手の千日手により{win_side}の勝ち"),
         "repetition": ("千日手", f"まで{last}手で千日手"),
         "max_moves": ("持将棋", f"まで{last}手で最大手数により持将棋"),
@@ -1825,31 +2116,90 @@ TIMED_END = ("resign", "declaration", "time_loss")
 
 
 def is_selfplay_extra(ex: dict | None) -> bool:
-    """yo_selfplay_psv.py の解析値 (対局時・解析ごとの評価値・採用の仕方) があるか。"""
-    return bool(ex) and any(ex.get(k) for k in ("play", "analyses", "from"))
+    """yo_selfplay_psv.py の解析値 (解析ごとの評価値・採用の仕方) があるか。"""
+    return bool(ex) and bool(ex.get("analyses") or ex.get("from"))
 
 
-def info_line(head: str, usi: str | None, turn: int, pv: str = "") -> str | None:
-    if not usi:
-        return None
-    return f"{head} 候補1 時間 00:00.0 深さ 0 ノード数 0 評価値 {kif_score_text(usi, turn)} 読み筋 {pv}"
+def has_selfplay(g: KGame) -> bool:
+    return any(is_selfplay_extra(ex) for ex in g.extra.values())
+
+
+def info_time(ms: int | None) -> str:
+    """ShogiGUI の「時間 00:01.0」。"""
+    m, rest = divmod(ms or 0, 60000)
+    return f"{m:02d}:{rest // 1000:02d}.{rest % 1000 // 100}"
+
+
+def engine_line(head: str, info: dict | None, usi: str, turn: int, pv: str) -> str:
+    """ShogiGUI の「**対局 候補1 時間 00:01.0 深さ 17/33 ノード数 2548167 評価値 2↓ 読み筋 ▲２六歩(27) …」の行。
+    usi は手番 turn から見た評価値 (書くのは先手から見た値)、pv は表記にした読み筋 (各手の後ろに空白)。"""
+    info = info or {}
+    return (f"{head} 候補{info.get('multipv', 1)} 時間 {info_time(info.get('time_ms'))} 深さ {info.get('depth', '0')} "
+            f"ノード数 {info.get('nodes', 0)} 評価値 {kif_score_text(usi, turn)} 読み筋 {pv}")
+
+
+def ana_head(info: dict) -> str:
+    return f"**解析 {info.get('engine', 0)} {'○' if info.get('match') else ''}"
+
+
+def raw_pv(info: dict, kind: str) -> str | None:
+    """読み解けなかった読み筋を、読んだときと同じ表記に書くときの元の文字列。"""
+    pt = info.get("pv_text")
+    return pt[1] if pt and pt[0] == kind else None
+
+
+def pv_kif(board: KifBoard, pv: list[str]) -> str:
+    """読み筋 (USI) を ShogiGUI の表記「▲２六歩(27) △同　歩(23) 」にする (board は書き換える)。"""
+    out = []
+    for u in pv:
+        mark = MARK[board.turn]
+        if u in ("resign", "win"):
+            out.append(f"{mark}{'投了' if u == 'resign' else '入玉勝ち'} ")
+            break
+        try:
+            out.append(f"{mark}{board.kif_move(u)} ")
+        except (KeyError, ValueError, IndexError):
+            break
+    return "".join(out)
+
+
+def pv_csa(board: KifBoard, pv: list[str]) -> str:
+    """読み筋 (USI) を CSA の「+2726FU -3334FU」にする (board は書き換える)。"""
+    out = []
+    for u in pv:
+        if u in ("resign", "win"):
+            out.append("%TORYO" if u == "resign" else "%KACHI")
+            break
+        try:
+            out.append(board.csa_move(u))
+            board.kif_move(u)
+        except (KeyError, ValueError, IndexError):
+            break
+    return " ".join(out)
 
 
 ADOPT_LABEL = {"play": "対局時", "mean": "勝率平均", "mate": "詰み優先"}
 
 
-def score_comments(g: KGame, k: int, turn: int) -> list[str]:
-    """局面 k の評価値の行 (KIF / KI2。先頭の * も含む)。"""
+def score_comments(g: KGame, k: int, board: KifBoard, csa: bool = False) -> list[str]:
+    """局面 k (board) の評価値・解析の行 (KIF / KI2 は先頭の * も含む。csa なら CSA の「'」の後ろの形)。"""
     ex = g.extra.get(k)
     v = g.scores.get(k)
+    turn = board.turn
+    pv_of = pv_csa if csa else pv_kif
     if not is_selfplay_extra(ex):
+        if ex and ex.get("ana"):
+            return [engine_line(ana_head(a), a, a["score"], turn,
+                                (r + " ") if (r := raw_pv(a, "csa" if csa else "kif")) is not None
+                                else pv_of(board.clone(), a.get("pv") or []))
+                    for a in ex["ana"]]
         if v is None:
             return []
-        return [info_line("**解析 0 ", value_usi(v), turn)]
+        return [engine_line("**解析 0 ", None, value_usi(v), turn, "")]
     lines = []
     for i, sc in enumerate(ex.get("analyses") or []):
-        if (line := info_line(f"**解析 {i} ", sc, turn)) is not None:
-            lines.append(line)
+        if sc:
+            lines.append(engine_line(f"**解析 {i} ", None, sc, turn, ""))
     src = ex.get("from") or ""
     if v is None:
         lines.append("*採用 なし (詰ます詰みと詰まされる詰みが食い違ったため書き出さない)" if src == "mate_conflict"
@@ -1866,12 +2216,32 @@ def score_comments(g: KGame, k: int, turn: int) -> list[str]:
     return lines
 
 
-def kif_head(g: KGame, board: KifBoard, csa: bool = False) -> list[str]:
-    """KIF / KI2 の対局の情報と開始局面。"""
+def play_line(g: KGame, k: int, turn: int, before: KifBoard | None, default_pv: str) -> str | None:
+    """局面 k (手番 turn。before は k + 1 手目を指す前の盤面) で指した手の探索の「**対局」の行 (なければ None)。"""
+    ex = g.extra.get(k) or {}
+    if not ex.get("play"):
+        return None
+    info = ex.get("play_info") or {}
+    pv = info.get("pv")
+    if (r := raw_pv(info, "kif")) is not None:
+        text = r + " "
+    else:
+        text = pv_kif(before.clone(), pv) if pv and before is not None else default_pv
+    return engine_line("**対局", info, ex["play"], turn, text)
+
+
+def needs_before(g: KGame, k: int) -> bool:
+    info = (g.extra.get(k) or {}).get("play_info") or {}
+    return bool(info.get("pv")) and raw_pv(info, "kif") is None
+
+
+def kif_head(g: KGame, board: KifBoard, ki2: bool = False) -> list[str]:
+    """KIF / KI2 の対局の情報と開始局面 (ShogiGUI と同じく、KI2 の平手は手合割の行を書かない)。"""
     out = [f"{k}：{v}" for k, v in g.headers]
     base = g.sfen.rsplit(" ", 1)[0]
     if board.is_hirate():
-        out.append("手合割：平手")
+        if not ki2:
+            out.append("手合割：平手")
     elif base in HANDICAP_OF and g.start_ply == 1:
         out.append(f"手合割：{HANDICAP_OF[base]}")
     else:
@@ -1882,9 +2252,9 @@ def kif_head(g: KGame, board: KifBoard, csa: bool = False) -> list[str]:
 
 
 def head_marks(g: KGame) -> list[str]:
-    """kifujsonl_to_kif.py と同じ、解析のエンジンと局番号の行 (yo_selfplay の解析値があるときだけ)。"""
-    if not any(is_selfplay_extra(ex) for ex in g.extra.values()):
-        return []
+    """解析のエンジンの行 (ShogiGUI の「**Engines 0 名前」) と、yo_selfplay の局番号の行。"""
+    if not has_selfplay(g):
+        return [f"**Engines {i} {name}" for i, name in g.engines]
     n_passes = max((len(ex.get("analyses") or []) for ex in g.extra.values()), default=0)
     out = [f"**Engines {k} YaneuraOu 解析{k + 1}回目" for k in range(n_passes)]
     if g.game_no is not None:
@@ -1896,29 +2266,29 @@ def game_to_kif(g: KGame) -> list[str]:
     board = KifBoard(g.sfen)
     # 手数 = gamePly (局面図から始まる対局は「手数＝N」の行を書き、N + 1 手目から数える)
     out = kif_head(g, board) + ["手数----指手---------消費時間--"] + head_marks(g)
-    out += score_comments(g, 0, board.turn) + ["*" + c for c in g.comments.get(0, [])]
+    out += score_comments(g, 0, board) + ["*" + c for c in g.pre_comments + g.comments.get(0, [])]
     total = [0, 0]
 
     def time_of(k: int, turn: int) -> str:
         ms = g.times.get(k)
         if ms is None:
-            return TIME0
+            return TIME0 if not g.times else kif_time(0, total[turn])
         total[turn] += ms
         return kif_time(ms, total[turn])
 
     for k, usi in enumerate(g.moves):
         ply, turn = board.ply, board.turn
+        before = board.clone() if needs_before(g, k) else None
         text = board.kif_move(usi)
         out.append(f"{ply:4d} {text.ljust(15)}{time_of(k, turn)}")
-        if (line := info_line("**対局", (g.extra.get(k) or {}).get("play"), turn, f"{MARK[turn]}{text} ")) is not None:
+        if (line := play_line(g, k, turn, before, f"{MARK[turn]}{text} ")) is not None:
             out.append(line)
-        out += score_comments(g, k + 1, board.turn) + ["*" + c for c in g.comments.get(k + 1, [])]
+        out += score_comments(g, k + 1, board) + ["*" + c for c in g.comments.get(k + 1, [])]
     n = board.ply
     term, summary = end_info(g, n - 1, board.turn)
     n_moves = len(g.moves)
-    out.append(f"{n:4d} {term.ljust(15)}{time_of(n_moves, board.turn) if n_moves in g.times else TIME0}")
-    if (line := info_line("**対局", (g.extra.get(n_moves) or {}).get("play"), board.turn,
-                          f"{MARK[board.turn]}{term} ")) is not None:
+    out.append(f"{n:4d} {term.ljust(15)}{time_of(n_moves, board.turn)}")
+    if (line := play_line(g, n_moves, board.turn, board, f"{MARK[board.turn]}{term} ")) is not None:
         out.append(line)
     out += ["*" + c for c in g.end_comments]
     out.append(summary)
@@ -1928,104 +2298,133 @@ def game_to_kif(g: KGame) -> list[str]:
 def game_to_ki2(g: KGame) -> list[str]:
     board = KifBoard(g.sfen)
     cboard = cshogi.Board(g.sfen)
-    out = kif_head(g, board) + head_marks(g)
-    out += score_comments(g, 0, board.turn) + ["*" + c for c in g.comments.get(0, [])]
+    out = kif_head(g, board, ki2=True) + head_marks(g)
+    out += score_comments(g, 0, board) + ["*" + c for c in g.pre_comments + g.comments.get(0, [])]
     row: list[str] = []
     last_to = None
     for k, usi in enumerate(g.moves):
         turn = board.turn
+        before = board.clone() if needs_before(g, k) else None
         m = cboard.move_from_usi(usi)
         text = ki2_text(cboard, m, last_to)
         cboard.push(m)
-        board.kif_move(usi)
+        kif_text = board.kif_move(usi)
         last_to = cshogi.move_to(m)
         row.append(text)
         comments = []
-        if (line := info_line("**対局", (g.extra.get(k) or {}).get("play"), turn, f"{text} ")) is not None:
+        # 対局の行の読み筋は KIF の表記 (ShogiGUI と同じ)
+        if (line := play_line(g, k, turn, before, f"{text[0]}{kif_text} ")) is not None:
             comments.append(line)
-        comments += score_comments(g, k + 1, board.turn) + ["*" + c for c in g.comments.get(k + 1, [])]
+        comments += score_comments(g, k + 1, board) + ["*" + c for c in g.comments.get(k + 1, [])]
         if comments or len(row) >= 6:
             out.append("　".join(row))
             out += comments
             row = []
     if row:
         out.append("　".join(row))
-    # KI2 は「まで…」の行だけで終局を表す (kifujsonl_to_kif.py と同じ)。終局のあとのコメントはその後ろに書く
+    # KI2 は「まで…」の行だけで終局を表す。終局の行の対局の評価値とコメントは、ShogiGUI と同じく「まで…」の前に書く
     term, summary = end_info(g, board.ply - 1, board.turn)
-    out.append(summary)
-    if (line := info_line("**対局", (g.extra.get(len(g.moves)) or {}).get("play"), board.turn,
-                          f"{MARK[board.turn]}{term} ")) is not None:
+    if (line := play_line(g, len(g.moves), board.turn, board, f"{MARK[board.turn]}{term} ")) is not None:
         out.append(line)
     out += ["*" + c for c in g.end_comments]
+    out.append(summary)
     return out
 
 
-CSA_END = {"resign": ("%TORYO", "toryo"), "mate": ("%TSUMI", "tsumi"), "declaration": ("%KACHI", "kachi"),
+# 終局の指し手と floodgate の summary の語 (詰みは floodgate と同じく、詰まされた側の投了として書く)
+CSA_END = {"resign": ("%TORYO", "toryo"), "mate": ("%TORYO", "toryo"), "declaration": ("%KACHI", "kachi"),
            "time_loss": ("%TIME_UP", "time up"), "repetition": ("%SENNICHITE", "sennichite"),
            "perpetual_check": ("%SENNICHITE", "oute_sennichite"), "max_moves": ("%MAX_MOVES", "max_moves"),
            "jishogi": ("%JISHOGI", "jishogi"), "draw": ("%HIKIWAKE", "hikiwake"),
-           "illegal": ("%ILLEGAL_MOVE", "illegal move")}
+           "illegal": ("%ILLEGAL_MOVE", "illegal move"), "abort": ("%CHUDAN", "abnormal")}
 
 
-def csa_comment_score(g: KGame, k: int, turn: int) -> list[str]:
-    """局面 k の評価値の行 (CSA)。yo_selfplay の解析値がなければ floodgate の「'** 値」(指した側から見た値)。"""
-    ex = g.extra.get(k)
-    if not is_selfplay_extra(ex):
-        v = g.scores.get(k)
-        if v is None:
-            return []
-        # 開始局面は指した手がないので、ShogiGUI の解析と同じ形 (先手視点) で書く
-        return [f"'** {-v}"] if k > 0 else [f"'*解析 0 評価値 {kif_score_text(value_usi(v), turn)} (先手視点)"]
-    lines = []
-    for i, sc in enumerate(ex.get("analyses") or []):
-        if sc is not None:
-            lines.append(f"'*解析 {i} 評価値 {kif_score_text(sc, turn)} (先手視点)")
-    return lines + ["'" + x for x in score_comments(g, k, turn) if x.startswith("*採用")]
+# floodgate が局面の前に書く対局条件のコメント (CSA プロトコルの Game_Summary の項目)
+STAR_BLACK_MARK = "'*対局の評価値は先手視点"  # yo_selfplay の解析値を書いた CSA の「'**」が先手視点である印
+RE_CSA_PRE = re.compile(r"^(Max_Moves|Least_Time_Per_Move|Increment|Time_Unit|Total_Time|Byoyomi|Delay|Time_Roundup):")
+
+
+def star_value(usi: str, turn: int) -> int:
+    """手番 turn から見た USI の評価値を、floodgate の「'**」の値 (先手から見た値。詰みは ±(32000 - 手数)) にする。"""
+    v = usi_score_value(usi) or 0
+    return v if turn == BLACK else -v
 
 
 def game_to_csa(g: KGame) -> list[str]:
+    """floodgate と同じ形の CSA。指した手の探索の評価値 (先手から見た値) と読み筋 (次の手から) は「'** 値 読み筋」、
+    ShogiGUI の解析は「'*解析 0 ○ 候補1 … 読み筋 +2726FU …」(読み筋は CSA の表記) にする。"""
     board = KifBoard(g.sfen)
-    out = ["V2.2", f"N+{g.names[0]}", f"N-{g.names[1]}"]
+    selfplay = has_selfplay(g)
+    has_play = any(ex.get("play") for ex in g.extra.values())
+    has_ana = any(ex.get("ana") for ex in g.extra.values())
+    # 対局時の評価値も解析もない (psv などからの変換) なら、局面の評価値を floodgate と同じ「'**」(指した後の局面の値) で書く
+    scores_as_star = not selfplay and not has_play and not has_ana
+    out = ["V2", f"N+{g.names[0]}", f"N-{g.names[1]}"]
+    comments0 = g.comments.get(0, [])
+    pre = g.pre_comments
+    if not pre:  # KIF などから: floodgate の対局条件のコメント (Max_Moves など) は局面の前に戻す
+        pre = [c for c in comments0 if RE_CSA_PRE.match(c)]
+        comments0 = [c for c in comments0 if not RE_CSA_PRE.match(c)]
+    out += ["'" + c for c in pre]
     marks = head_marks(g)
-    if marks and g.game_no is not None and not any(k == "棋戦" for k, _ in g.headers):
+    if selfplay and g.game_no is not None and not any(k == "棋戦" for k, _ in g.headers):
         out.append(f"$EVENT:yo_selfplay_psv game {g.game_no}")  # kifujsonl_to_kif.py と同じ (読むときは捨てる)
+    end_time = next((v for k, v in g.headers if k == "終了日時"), None)
     for k, v in g.headers:
+        if k == "終了日時":
+            continue  # floodgate と同じく、最後に「'$END_TIME:」で書く
         if k in KIF_TO_CSA:
             out.append(f"{KIF_TO_CSA[k]}:{v}")
         elif k.startswith("$"):
             out.append(f"{k}:{v}")
     out += [f"'{k}：{v}" for k, v in g.headers if k not in KIF_TO_CSA and not k.startswith("$")]
     out += board.csa_position()
-    if marks:
-        out += [f"'game {g.game_no} 終局理由 {g.reason}" for x in marks if x.startswith("*game")]
-        out += ["'" + x[1:] for x in marks if not x.startswith("*game")]
-    out += csa_comment_score(g, 0, board.turn) + ["'" + c for c in g.comments.get(0, [])]
+    out += [f"'game {g.game_no} 終局理由 {g.reason}" for x in marks if x.startswith("*game")]
+    out += ["'" + x[1:] for x in marks if not x.startswith("*game")]
+    if selfplay and has_play:
+        out.append(STAR_BLACK_MARK)
+    if not scores_as_star or (0 in g.scores and not selfplay):
+        out += ["'" + x[1:] for x in score_comments(g, 0, board, csa=True)]
+    out += ["'" + c for c in comments0]
     for k, usi in enumerate(g.moves):
         turn = board.turn
+        ex = g.extra.get(k) or {}
         out.append(board.csa_move(usi))
         board.kif_move(usi)
         if (t := g.times.get(k)) is not None:
             out.append(f"T{t // 1000}")
-        if (play := (g.extra.get(k) or {}).get("play")):
-            if play.split()[0] == "cp":  # floodgate と同じ「'** 値」(指した側から見た値。kifujsonl_to_kif.py と同じ)
-                out.append(f"'** {play.split()[1]}")
+        if ex.get("play"):
+            info = ex.get("play_info") or {}
+            pv = info.get("pv") or []
+            if (r := raw_pv(info, "csa_next")) is not None:
+                rest = r
             else:
-                out.append(f"'*対局 評価値 {kif_score_text(play, turn)} (先手視点)")
-        out += csa_comment_score(g, k + 1, board.turn) + ["'" + c for c in g.comments.get(k + 1, [])]
+                rest = pv_csa(board.clone(), pv[1:]) if len(pv) > 1 and pv[0] == usi else ""
+            out.append(f"'** {star_value(ex['play'], turn)}" + (f" {rest}" if rest else ""))
+        elif scores_as_star and (v := g.scores.get(k + 1)) is not None:
+            out.append(f"'** {v if board.turn == BLACK else -v}")
+        if not scores_as_star:
+            out += ["'" + x[1:] for x in score_comments(g, k + 1, board, csa=True)]
+        out += ["'" + c for c in g.comments.get(k + 1, [])]
     special, kind = CSA_END.get(g.reason, ("%CHUDAN", "abnormal"))
     if g.result in ("black", "white") and g.reason not in CSA_END:
         special, kind = "%TORYO", "toryo"
     elif g.result == "draw" and g.reason not in CSA_END:
         special, kind = "%HIKIWAKE", "hikiwake"
+    if g.reason == "illegal" and g.winner == board.turn:  # 手番でない側 (直前に指した側) の反則
+        special = "%-ILLEGAL_ACTION" if board.turn == BLACK else "%+ILLEGAL_ACTION"
     out.append(special)
     if (t := g.times.get(len(g.moves))) is not None:
         out.append(f"T{t // 1000}")
     if (play := (g.extra.get(len(g.moves)) or {}).get("play")):
         out.append(f"'*対局 評価値 {kif_score_text(play, board.turn)} (先手視点)")
     out += ["'" + c for c in g.end_comments]
+    out += ["'" + x for x in board.csa_position(alpha_hands=True)]  # floodgate と同じ終局の局面
     if special != "%CHUDAN":
         res = {"black": ("win", "lose"), "white": ("lose", "win")}.get(g.result, ("draw", "draw"))
         out.append(f"'summary:{kind}:{g.names[0] or 'sente'} {res[0]}:{g.names[1] or 'gote'} {res[1]}")
+    if end_time is not None:
+        out.append(f"'$END_TIME:{end_time}")
     return out
 
 
@@ -2199,8 +2598,13 @@ def account(g: KGame, fmt: str, rep: Report, cfg: argparse.Namespace, rows: list
         rep.add(fmt, "times_rounded")
     if "comments" not in caps and (any(g.comments.values()) or g.end_comments):
         rep.add(fmt, "comments_lost")
-    if "extra" not in caps and any(is_selfplay_extra(ex) for ex in g.extra.values()):
+    if "extra" not in caps and has_selfplay(g):
         rep.add(fmt, "extra_lost")
+    elif "extra" not in caps and any(ex.get("play") or ex.get("ana") for ex in g.extra.values()):
+        rep.add(fmt, "engine_lost")
+    if fmt == "csa" and any(any(i.get(x) for x in ("time_ms", "nodes", "depth") if i.get(x) != "0")
+                            for ex in g.extra.values() if (i := ex.get("play_info"))):
+        rep.add(fmt, "engine_info_lost")
     if "cand" not in caps and g.candidates:
         rep.add(fmt, "cand_lost")
     if fmt == "hcpe3" and n and len(g.candidates) < n:
@@ -2241,6 +2645,24 @@ STATUS_NAMES = {
 }
 
 
+def play_scores(g: KGame) -> dict[int, int]:
+    """対局時の評価値 (局面 k で指した手の探索の値) を、指した後の局面 k + 1 の評価値にしたもの。"""
+    out = {}
+    for k, ex in g.extra.items():
+        if k < len(g.moves) and ex.get("play") and (v := usi_score_value(ex["play"])) is not None:
+            out[k + 1] = clamp16(-v)
+    return out
+
+
+def teacher_scores(g: KGame) -> dict[int, int] | None:
+    """教師の形式に書く局面の評価値。局面の評価値がない局面は、対局時の評価値で補う (yo_selfplay の棋譜は補わない)。
+    補うものがなければ None。"""
+    if has_selfplay(g):
+        return None
+    extra = {k: v for k, v in play_scores(g).items() if k not in g.scores}
+    return {**extra, **g.scores} if extra else None
+
+
 def render(g: KGame, cfg: argparse.Namespace) -> Rendered:
     r = Rendered(source=g.source, error=g.error, game_no=g.game_no, result=g.result, reason=g.reason,
                  conflict=g.conflict)
@@ -2265,29 +2687,39 @@ def render(g: KGame, cfg: argparse.Namespace) -> Rendered:
         g.names[1] = cfg.white_name
     r.digest = hashlib.blake2b((g.sfen + " " + " ".join(g.moves)).encode(), digest_size=12).digest()
     rep = Report()
+    if any(f in cfg.formats for f in KIFU_TEXT + ("kifujsonl",)):
+        resolve_pvs(g)
+    # 教師の形式は局面の評価値を使う。局面の評価値がない対局 (floodgate・将棋所・ShogiGUI の対局だけの棋譜) は、
+    # 対局時の評価値 (指した側の探索の値) を指した後の局面の評価値にする
+    tg = g
+    if any(f in TEACHER for f in cfg.formats) and (ps := teacher_scores(g)) is not None:
+        tg = KGame(**{**g.__dict__, "scores": ps})
     paired = "psv" in cfg.formats  # psv と kifujsonl を一緒に書くと、JSONL は psv の対局・局面と組になる
     unknown_skip = g.result == "unknown" and cfg.unknown_result == "skip"
-    psv_rows = teacher_rows(g, cfg, final=g.final_record)
+    psv_rows = teacher_rows(tg, cfg, final=g.final_record)
     for fmt in cfg.formats:
-        g2 = g
+        g2 = tg if fmt in TEACHER else g
+        if fmt in TEACHER and tg is not g:
+            rep.add(fmt, "play_as_score", len(tg.scores) - len(g.scores))
         if fmt in TEACHER and g.result == "unknown":
             if unknown_skip:
                 rep.add(fmt, "unknown_skip")
                 continue
             rep.add(fmt, "unknown_draw")
-            g2 = KGame(**{**g.__dict__, "result": "draw"})
+            g2 = KGame(**{**g2.__dict__, "result": "draw"})
         elif fmt == "kifujsonl" and paired and unknown_skip:
             rep.add(fmt, "unknown_skip_paired")
             continue
         elif fmt in KIFU_TEXT and g.result == "unknown" and g.reason == "unknown":
             rep.add(fmt, "unknown_abort")
-        rows = psv_rows if fmt == "psv" else teacher_rows(g, cfg, final=False) if fmt == "hcpe" else None
+        rows = psv_rows if fmt == "psv" else teacher_rows(tg, cfg, final=False) if fmt == "hcpe" else None
         account(g2, fmt, rep, cfg, rows)
         try:
             if fmt in ("kif", "kifu"):
-                r.items[fmt] = game_to_kif(g2)
+                # UTF-8 の KIF は ShogiGUI と同じく、BOM と「#KIF version=2.0 encoding=UTF-8」の行から始める
+                r.items[fmt] = (["#KIF version=2.0 encoding=UTF-8"] if fmt == "kifu" else []) + game_to_kif(g2)
             elif fmt in ("ki2", "ki2u"):
-                r.items[fmt] = game_to_ki2(g2)
+                r.items[fmt] = (["#KI2 version=2.0 encoding=UTF-8"] if fmt == "ki2u" else []) + game_to_ki2(g2)
             elif fmt == "csa":
                 r.items[fmt] = game_to_csa(g2)
             elif fmt == "sfen":
@@ -2297,7 +2729,7 @@ def render(g: KGame, cfg: argparse.Namespace) -> Rendered:
             elif fmt == "psv":
                 r.items[fmt] = game_to_psv(g2, psv_rows)
                 r.positions[fmt] = len(psv_rows)
-                r.scored = sum(1 for k in psv_rows if k in g.scores)
+                r.scored = sum(1 for k in psv_rows if k in tg.scores)
             elif fmt == "hcpe":
                 r.items[fmt] = game_to_hcpe(g2, rows)
                 r.positions[fmt] = len(rows)
@@ -2358,6 +2790,10 @@ def game_to_jsonl(g: KGame, no: int | None, psv_rows: set[int]) -> dict:
         out["reason_guessed"] = True
     if any(r is not None for r in g.rates):
         out["rates"] = g.rates
+    if g.engines:
+        out["engines"] = [[i, name] for i, name in g.engines]
+    if g.pre_comments:
+        out["pre_comments"] = g.pre_comments
     out["source"] = g.source
     return out
 
@@ -2457,7 +2893,9 @@ class Outputs:
                 if path.exists() and not cfg.force:
                     self.status["exists"] += 1
                     continue
-                with open(path, "w", encoding=enc or cfg.encoding, errors="replace", newline="\r\n") as w:
+                # ShogiGUI の KIF / KI2 は CRLF、floodgate の CSA は LF
+                with open(path, "w", encoding=enc or cfg.encoding, errors="replace",
+                          newline="\n" if fmt == "csa" else "\r\n") as w:
                     w.write("\n".join(payload) + ("\n" if fmt == "csa" else "\n\n"))
             elif fmt == "sfen":
                 self.handles[fmt].write(payload + "\n")
@@ -2577,7 +3015,14 @@ EPILOG = r"""
   floodgate の強い対局だけを、棋譜のコメントの評価値 (「'** 123」) つきで PSV にする
     kifu_convert.py D:\kifu\floodgate --to psv -o fg.psv --min-rate 3500 --skip-no-score --dedup-games --jobs 8
 
-  他のソフトで解析した KIF のコメントの評価値 (「評価値 123」) を使う
+  ShogiGUI・将棋所で指した (解析した) 棋譜を、棋譜の評価値つきで PSV にする
+    kifu_convert.py gui_kifu --to psv -o gui.psv --skip-no-score
+    (ShogiGUI の解析の値、なければ対局時の値 (ShogiGUI の「**対局」・将棋所のコメントの評価値) を使う)
+
+  ShogiGUI で見るための KIF・floodgate と同じ形の CSA にする
+    kifu_convert.py floodgate_csa --to kif -o kif     /     kifu_convert.py gui_kifu --to csa -o csa
+
+  その他のソフトの KIF のコメントの評価値 (「評価値 123」) を使う
     kifu_convert.py analyzed --to psv -o analyzed.psv --comment-score black --skip-no-score
     (評価値が指した側から見た値なら --comment-score mover。最後に表示する一致率が 50% を下回るなら向きが逆)
 
@@ -2633,12 +3078,12 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--encoding-in", default="auto",
                    help="kif / ki2 / csa を読む文字コード (auto は UTF-8 で読めなければ cp932)")
     g.add_argument("--comment-score", choices=["black", "mover"], default=None,
-                   help="他のソフトの KIF / KI2 / CSA のコメントの「評価値 123」を評価値として読む。black=先手から見た値 "
-                        "(ShogiGUI の解析など), mover=指した側から見た値 (将棋所の対局など)。最後に評価値の符号と勝敗の "
-                        "向きの一致率を表示する")
+                   help="KIF / KI2 / CSA のふつうのコメントにある「評価値 123」を評価値として読む。black=先手から見た値, "
+                        "mover=指した側から見た値。最後に評価値の符号と勝敗の向きの一致率を表示する (ShogiGUI の「**対局」"
+                        "「**解析」・将棋所の評価値と読み筋・floodgate の「'**」は、付けなくても読む)")
     g.add_argument("--drop-scores", action="store_true",
-                   help="入力の評価値 (CSA の「'** 123」・解析の行・psv などの値) を使わない。棋譜を psv_rescore.py で "
-                        "探索し直すための PSV (評価値 0) を作るときなど")
+                   help="入力の評価値と読み筋 (ShogiGUI・将棋所・floodgate の評価値・psv などの値) を使わない。棋譜を "
+                        "psv_rescore.py で探索し直すための PSV (評価値 0) を作るときなど")
     g.add_argument("--broken", choices=["drop", "split"], default="drop",
                    help="psv の壊れた対局 (局面の抜け・途中の指し手 0・勝敗の食い違い・非合法手。gamePly が増え続けている "
                         "間を 1 局とみなす): drop=書かない, split=つながる所ごとに別の対局として書く "
