@@ -6,7 +6,7 @@
 
 調べること
   1. 形式       : サイズが 40 の倍数か / score が ±32000 以内か / game_result が -1・0・1 か /
-                  padding が 0 か / gamePly が 1 以上か
+                  padding が 0 か / gamePly が 1 以上か / 40 バイトすべて 0 のレコードがないか
   2. 対局       : gamePly が前の局面より小さくなった所を新しい対局の始まりとして局数を数える。
                   1 局の中で、勝敗 (手番側から見た値) の向きが手番と食い違っていないか
                   (先手から見た勝敗が局の途中で変わったら、壊れているか対局の切れ目の見落とし)
@@ -173,7 +173,11 @@ def scan(path: Path, total: int, probs: Problems, games: bool = True, keep_games
         probs.add("game_result が -1・0・1 以外", int(m.sum()), where(m))
         m = pad != 0
         probs.add("padding (40 バイト目) が 0 でない", int(m.sum()), where(m))
-        m = ply == 0
+        # 40 バイトすべて 0 のレコードは、書き出しの途中で止まったファイルなどにできる (BulletOu 5fc250e 以降は
+        # 学習で無視して WARN を出す)。gamePly も 0 なので、下の「gamePly が 0」とは分けて数える
+        zero = ~a.any(axis=1)
+        probs.add("40 バイトすべて 0 のレコード", int(zero.sum()), where(zero))
+        m = (ply == 0) & ~zero
         probs.add("gamePly が 0", int(m.sum()), where(m))
 
         absd = np.abs(score)
