@@ -437,6 +437,9 @@ python C:\ShogiScripts\PsvTools\psv_check.py better.psv --positions-only
 - 本当に問題があったときは `--fix` を付けると、問題のある対局を取り除いたファイルを**別名で**作ります
   (例: `teacher.fixed.psv`)。元のファイルは書き換えません。
 - 既定では 20 万局面を抜き出して cshogi で検査します。全局面を調べるなら `--sample 0` (時間がかかります)。
+- `40 バイトすべて 0 のレコード` と出たら、書き出しの途中で止まった (PC が落ちたなど) ファイルの可能性があります。
+  BulletOu (5fc250e 以降) は学習のときにこのレコードを無視して `WARN: ignored N all-zero teacher records` と表示しますが、
+  教師データとしては `--fix` で取り除いておく方が確実です。
 
 ### ステップ 3: S を確かめる (`psv_fit_scale.py`)
 
@@ -528,11 +531,39 @@ python C:\ShogiScripts\PsvTools\psv_shuffle.py test_excl.psv -o test.psv ^
 - 一時ファイルを使うので、メモリより大きな PSV も処理できます。**入力の約 2 倍の空きディスク容量**が必要です。
 - `--dedup-result-prior` を使うと「BulletOu では λ=1.0 (勝敗項なし) を勧めます」と表示されます。
   重複局面の評価値に試合の勝率がもう入っているので、勝敗を二重に使わないためです。
+  λ を 1 未満で学習するなら、次の `--lambda` を付けます。
 - **`--eval-only` には、勝敗欄が評価値の勝率で引いた値の PSV を書きます**
   (`branch.psv`、`better.psv`、`psv_rescore.py` の `tree_rescored.psv` など。`--eval-only` のあとに並べ、ほかの入力には書きません)。
   これらの局面も出力に入り、同じ局面の評価値の平均にも使いますが、本筋の局面と重なったときに
   「試合の勝率」(`--dedup-result-prior`) や勝敗欄に混ざらないようにします。
   混ざると、実際の対局の勝率が評価値の勝率の方へ薄まります。本筋と重ならなかった局面は、今までどおり引いた勝敗のまま出ます。
+
+#### λ を 1 未満で学習するとき (`--lambda`)
+
+BulletOu の学習の目標値は「λ × 評価値の勝率 + (1 − λ) × 勝敗」です。`--lambda` に学習の `lambda` を書くと、
+次の局面の評価値と勝敗欄を、学習でこの計算をしたときに**ちょうど狙った勝率になる組**に置き換えます
+(`--dedup-scale` は学習の `wrm_target_scaling` と同じ値にします)。
+
+| `--lambda-scope` | 置き換える局面 | 効果 |
+|---|---|---|
+| `dup` | 試合の勝率を混ぜた重複局面 (`--dedup-result-prior`) | 学習の勝敗項で試合の結果を二重に使わない |
+| `eval-only` | 実際の対局のレコードがない `--eval-only` の局面 | 評価値から引いた勝敗の揺らぎがなくなり、勝敗項は本物の対局結果にだけかかる |
+| `both` (既定) | 両方 | |
+
+```bat
+python C:\ShogiScripts\PsvTools\psv_shuffle.py teacher_nomax.psv --eval-only branch.psv better.psv tree_rescored.psv -o train.psv ^
+  --seed 5 --memory-mib 16384 ^
+  --dedup --dedup-mode trimmed --dedup-trim 10 --dedup-space winrate ^
+  --dedup-result-prior K --dedup-mate-conflict last --dedup-scale S --dedup-result sample ^
+  --lambda 0.8875
+```
+
+- 勝敗欄は、互角に近い局面 (λ = 0.8875、S = 545 なら評価値でおよそ ±120 以内) は引き分け、それより有利なら勝ち、不利なら負けにし、
+  評価値はそれに合わせて計算し直します。評価値の符号 (どちらが有利か) は変わりません。
+- それ以外の局面 (重複していない本筋の局面など) は変えないので、学習では今までどおり λ で本物の勝敗が混ざります。
+- 学習の `lambda`・`wrm_target_scaling` と違う値で作ると狙いがずれます。**学習の設定と必ずそろえてください**。
+  検証用 (`test.psv`) も同じ `--lambda` で作ると、検証の損失が学習と同じ目標値で測れます。
+- `--lambda` で作ったデータと作っていないデータで学習した結果は、検証の損失では比べられません (目標値が違うため)。対局で比べてください。
 
 ### ステップ 7: BulletOu で学習する
 
@@ -559,7 +590,7 @@ superbatches             = N
 |---|---|
 | 学習データ / 検証データ | `train.psv` / `test.psv` |
 | `wrm_target_scaling` | ステップ 3 の S |
-| λ (勝敗項の割合) | `--dedup-result-prior` を使ったときは 1.0 |
+| λ (勝敗項の割合) | `--dedup-result-prior` を使ったときは 1.0。`--lambda L` で作ったときは L |
 
 設定ファイルができたら学習します。ログはファイルに残しておくと後で比べやすくなります。
 

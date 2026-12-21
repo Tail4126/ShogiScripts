@@ -42,7 +42,25 @@ game_result の決め方 (``--dedup-result``):
             52% 勝ち・48% 負けの局面でも「勝ち」になるので、序盤のように何度も現れる局面ほど
             学習の勝敗項 ((1 - λ) × 勝敗) が実際より極端になる
 ``--dedup-result-prior`` を使うと、重複した局面の score に試合の勝率がすでに入っているので、
-学習の λ を 1 未満にすると試合の結果を二重に使うことになる (λ = 1.0 での学習を勧める)。
+学習の λ を 1 未満にすると試合の結果を二重に使うことになる (λ = 1.0 で学習するか、下の ``--lambda`` を使う)。
+
+λ を見越した score (``--lambda L``、``--lambda-scope``):
+  BulletOu の学習の目標値は λ × σ(score / S) + (1 − λ) × 勝敗 (勝ち 1 / 引き分け 0.5 / 負け 0。S は
+  wrm_target_scaling、offset 0)。--lambda に学習の lambda を、--dedup-scale に S を渡すと、次の局面の score と
+  game_result の組を、この目標値がちょうど狙った勝率 p になるものに置き換える:
+    dup        試合の勝率を混ぜた重複局面 (--dedup-result-prior)。p は混ぜた勝率。
+               学習の勝敗項で試合の結果を二重に使わなくなる
+    eval-only  実際の対局のレコードがない --eval-only の局面 (重複していない局面も含む)。p は score の勝率。
+               評価値から引いた勝敗の揺らぎがなくなり、学習の勝敗項は実際の対局の結果にだけかかる
+    both       両方 (既定)
+  勝敗は |p − 0.5| < (1 − λ) / 2 なら引き分け、それより勝率が高ければ勝ち、低ければ負けにし、
+  score = S × log((p − c × 勝敗) / (1 − p − c × (1 − 勝敗)))  (c = 1 − λ) とする。
+  例: λ = 0.8875、S = 545 なら、評価値でおよそ ±120 以内が引き分け。score の符号 (有利・不利の向き) は変わらず、
+  |score| は勝ち・負けにした局面では元以下、引き分けにした局面では約 1/λ 倍 (十数点まで) 大きくなる。
+  上のどちらでもない局面 (重複のない実際の対局の局面など) は変えないので、学習では今までどおり λ で勝敗が混ざる。
+  詰みスコアと、BulletOu の score_drop_abs 31753 で除かれる |score| >= 31753 の局面も変えない。
+  学習の lambda・wrm_target_scaling と違う値で作ると目標値がずれるので、学習の設定と必ずそろえる
+  (テストの PSV も同じ --lambda で作ると、検証の損失が学習と同じ目標値で測れる)。
 
 勝敗が実際の対局の結果でない入力 (``--eval-only``):
   yo_selfplay_psv.py の --output-branch / --output-better や psv_rescore.py の出力は、勝敗欄を評価値の勝率で
@@ -360,17 +378,63 @@ def group_records(arr: np.ndarray, want_order: bool = False):
 
 
 EVAL_ONLY_OFS = 39  # --eval-only の入力の印を一時的に置く場所 (padding)。出力では 0 に戻す
+# --lambda で変えない |score| の下限 (詰みスコアと「確定しない詰みなどの上限値」31753)。BulletOu の
+# score_drop_abs 31753 で学習から除かれる値なので、そのままにしておく。変えた score もこれ未満に収める
+LAMBDA_SCORE_LIMIT = VALUE_MATE_IN_MAX_PLY - 1
+
+
+def lambda_target(p: np.ndarray, pc: np.ndarray, lam: float, scale: float) -> tuple[np.ndarray, np.ndarray]:
+    """学習の目標値 λ × σ(score / scale) + (1 − λ) × 勝敗 がちょうど p になる (score, game_result) を返す。
+
+    p は目標の勝率、pc は 1 − p (大きな評価値でも桁落ちしないよう別に渡す)。勝敗 r (勝ち 1 / 引き分け 0.5 / 負け 0、
+    game_result は 1 / 0 / -1) は、|p − 0.5| < (1 − λ) / 2 なら引き分け、それより勝率が高ければ勝ち、低ければ負け
+    (λ = 0.8875 なら 44.4〜55.6%、scale 545 の評価値でおよそ ±120 が引き分け)。
+    score = scale × log((p − c × r) / (pc − c × (1 − r)))   (c = 1 − λ)。λ が 0.5 以上 1 未満なら、どの p でも成り立つ。
+    この選び方だと score の符号は p の向き (有利・不利) のまま変わらない。|score| は、勝ち・負けにした局面では
+    p を評価値に直した値以下になり、引き分けにした局面では約 1/λ 倍 (±120 の範囲なので十数点まで) 大きくなる。
+    (引き分けだけを使うと、p が 1 − c/2 や c/2 に近い局面で score がいくらでも大きくなるので、勝ち・負けも使う)
+    """
+    c = 1.0 - lam
+    d = 0.5 * (p - pc)  # p − 0.5 (pc から求めて、p が 1 に近くても正確に)
+    r = np.where(np.abs(d) < c / 2, 0.5, np.where(d > 0, 1.0, 0.0))
+    score = scale * (np.log(p - c * r) - np.log(pc - c * (1.0 - r)))
+    result = np.rint(2.0 * r - 1.0).astype(np.int8)
+    lim = LAMBDA_SCORE_LIMIT - 1
+    return np.clip(np.rint(score), -lim, lim).astype("<i2"), result
+
+
+def apply_lambda_eval_only(arr: np.ndarray, lam: float, scale: float, stats: dict[str, int]) -> None:
+    """padding (EVAL_ONLY_OFS) が 1 のレコード (勝敗が評価値から引いた値の局面) の score と game_result を、
+    学習の目標値が元の score の勝率 σ(score / scale) にちょうどなるように置き換える (--lambda。その場で書き換える)。"""
+    step = 1 << 20  # 一時配列 (1 レコードあたり数十バイト) が大きくならないよう、100 万件ずつ処理する
+    for a in range(0, len(arr), step):
+        part = arr[a:a + step]
+        s = np.ascontiguousarray(part[:, SCORE_OFS:SCORE_OFS + 2]).view("<i2").ravel()
+        idx = np.flatnonzero((part[:, EVAL_ONLY_OFS] == 1) & (np.abs(s.astype(np.int32)) < LAMBDA_SCORE_LIMIT))
+        if not len(idx):
+            continue
+        x = s[idx].astype(np.float64) / scale
+        new_score, new_result = lambda_target(1.0 / (1.0 + np.exp(-x)), 1.0 / (1.0 + np.exp(x)), lam, scale)
+        part[idx, SCORE_OFS:SCORE_OFS + 2] = new_score.view(np.uint8).reshape(-1, 2)
+        part[idx, RESULT_OFS] = new_result.view(np.uint8)
+        stats["eval_only"] = stats.get("eval_only", 0) + len(idx)
+        stats["draw"] = stats.get("draw", 0) + int(np.count_nonzero(new_result == 0))
 
 
 def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
                   space: str = "score", scale: float = 600.0, mate_conflict: str = "skip",
                   result_prior: float = 0.0, stats: dict[str, int] | None = None,
                   result_mode: str = "majority", rng: np.random.Generator | None = None,
-                  eval_only: bool = False) -> np.ndarray:
+                  eval_only: bool = False, lam: float | None = None,
+                  lam_stats: dict[str, int] | None = None) -> np.ndarray:
     """PackedSfen が同じレコードを 1 件にまとめる (arr: (n, 40) uint8)。まとめ方はモジュール説明を参照。
 
     出力は、各局面が入力で最初に現れた順に並ぶ。
     eval_only=True なら、padding (EVAL_ONLY_OFS) が 1 のレコードは勝敗を使わない (--eval-only。モジュール説明を参照)。
+    出力の padding (EVAL_ONLY_OFS) は、実際の対局のレコードがない局面 (--eval-only の入力にしかない局面) で 1、
+    ほかは 0 (呼び出し側が --lambda の eval-only の処理に使い、書き出す前に 0 に戻す)。
+    lam を渡すと、試合の勝率を混ぜた局面の score と game_result を、学習 (λ = lam) の目標値がちょうど
+    混ぜた勝率になる組に置き換える (--lambda。lam_stats の "dup" と "draw" に数を加える)。
     stats を渡すと、詰みを優先した局面数 ("mate")、詰みが食い違った局面数 ("conflict")、
     試合の勝率を混ぜた局面数 ("result") と、そのうち試合の勝率の方が重かった局面数 ("result_major")
     を加算する。
@@ -484,6 +548,7 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
         res_counts = np.where(use_all, counts, n_real).astype(np.int32)
     else:
         countable = None
+        use_all = None
         res_counts = counts
     n_res_win = np.bincount(inv[rw], minlength=n_groups)
     n_res_loss = np.bincount(inv[rl], minlength=n_groups)
@@ -502,6 +567,7 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
 
     # 試合の勝率を混ぜる (重複した局面だけ。詰みの局面は後で詰みの優先が上書きする)
     blended = np.zeros(n_groups, dtype=bool)
+    p_blend = None
     if result_prior > 0:
         eval_wr = 1.0 / (1.0 + np.exp(-agg / scale))
         wins = (result_sum + res_counts) / 2.0  # 勝ち + 0.5 × 引き分け
@@ -511,6 +577,8 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
         # --eval-only のときは、実際の対局のレコードが 2 件以上ある局面だけに混ぜる
         blended = (counts > 1) if countable is None else (n_real > 1)
         agg = np.where(blended, mixed, agg)
+        if lam is not None:
+            p_blend = p  # --lambda で、混ぜた勝率から score と勝敗の組を求め直す
         del eval_wr, wins, p, mixed
 
     # 詰みの優先 (trimmed / median で除外された分も含め、重複全体の詰みを見る)。
@@ -551,6 +619,8 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
                 np.count_nonzero(used & (res_counts >= result_prior)))
             del used
         stats["result_mixed"] = stats.get("result_mixed", 0) + n_mixed
+    # --lambda: 試合の勝率を混ぜた局面 (詰みを優先した局面を除く)
+    lam_sel = (blended & (n_win == 0) & (n_loss == 0)) if p_blend is not None else None
     del scores, n_win, n_loss, only_win, only_loss, blended
     if result_mode == "sample":
         # 局面ごとに、重複したレコードから 1 件を一様に選んでその勝敗を使う
@@ -573,11 +643,23 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
     del inv, grouped, result_sum, counts, starts
     new_score = np.clip(np.rint(agg), -32767, 32767).astype("<i2")
     del agg
+    if lam_sel is not None and lam_sel.any():
+        pb = p_blend[lam_sel]
+        new_score[lam_sel], new_result[lam_sel] = lambda_target(pb, 1.0 - pb, lam, scale)
+        if lam_stats is not None:
+            lam_stats["dup"] = lam_stats.get("dup", 0) + int(np.count_nonzero(lam_sel))
+            lam_stats["draw"] = lam_stats.get("draw", 0) + int(np.count_nonzero(new_result[lam_sel] == 0))
+        del pb
+    del lam_sel, p_blend
+    # 実際の対局のレコードがない局面の印 (--lambda の eval-only の処理に使う。呼び出し側で 0 に戻す)
+    marker = use_all.astype(np.uint8) if use_all is not None else None
 
     if mate_conflict == "skip" and conflict.any():
         # 詰みが食い違った局面は出力しない (出力を作ってから除くと、出力の大きさの配列がもう 1 つできるので先に除く)
         ok = ~conflict
         first, new_score, new_result = first[ok], new_score[ok], new_result[ok]
+        if marker is not None:
+            marker = marker[ok]
         del ok
     del conflict
     out = np.take(arr, first, axis=0)  # 局面ごとの最初の 1 件 (最初に現れた順。コピー)
@@ -585,15 +667,24 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
     out[:, SCORE_OFS:SCORE_OFS + 2] = new_score.view(np.uint8).reshape(-1, 2)
     out[:, RESULT_OFS] = new_result.view(np.uint8)
     if eval_only:
-        out[:, EVAL_ONLY_OFS] = 0
+        out[:, EVAL_ONLY_OFS] = marker
     return out
 
 
 DedupFn = Callable[[np.ndarray], np.ndarray]
+LambdaFn = Callable[[np.ndarray], None]
+
+
+def finish_eval_only(arr: np.ndarray, lam_eval: LambdaFn | None) -> None:
+    """--eval-only の印 (padding) を書き出す前に 0 に戻す。--lambda の eval-only の処理があれば先に行う。"""
+    if lam_eval is not None:
+        lam_eval(arr)
+    arr[:, EVAL_ONLY_OFS] = 0
 
 
 def shuffle_in_memory(inputs: list[Path], counts: list[int], output: Path, rng: np.random.Generator,
-                      dedup: DedupFn | None, eval_only: set[Path] | None = None) -> tuple[int, int]:
+                      dedup: DedupFn | None, eval_only: set[Path] | None = None,
+                      lam_eval: LambdaFn | None = None) -> tuple[int, int]:
     arr = np.empty((sum(counts), RECORD), dtype=np.uint8)
     pos = 0
     for p, n in zip(inputs, counts):
@@ -605,7 +696,7 @@ def shuffle_in_memory(inputs: list[Path], counts: list[int], output: Path, rng: 
     if dedup is not None:
         arr = dedup(arr)
     if eval_only:
-        arr[:, EVAL_ONLY_OFS] = 0
+        finish_eval_only(arr, lam_eval)
     perm = rng.permutation(len(arr))
     with open(output, "wb") as f:
         write_permuted(f, arr, perm)
@@ -655,7 +746,8 @@ def split_bucket(path: Path, size: int, k: int, dedup: bool, seed: int, level: i
 
 def shuffle_external(inputs: list[Path], counts: list[int], output: Path, rng: np.random.Generator,
                      dedup: DedupFn | None, seed: int, n_buckets: int, chunk_records: int,
-                     tmpdir: Path, eval_only: set[Path] | None = None, budget_records: int | None = None) -> tuple[int, int]:
+                     tmpdir: Path, eval_only: set[Path] | None = None, budget_records: int | None = None,
+                     lam_eval: LambdaFn | None = None) -> tuple[int, int]:
     """budget_records: 1 回にメモリで処理してよいレコード数の目安。バケットがこの RESPLIT_SLACK 倍を超えたら
     (同じ局面がとても多い --dedup や、バケットの数を上限で抑えたとき)、さらに小分けにしてから処理する。"""
     n_in = n_out = 0
@@ -727,7 +819,7 @@ def shuffle_external(inputs: list[Path], counts: list[int], output: Path, rng: n
             if dedup is not None:
                 arr = dedup(arr)
             if eval_only:
-                arr[:, EVAL_ONLY_OFS] = 0
+                finish_eval_only(arr, lam_eval)
             perm = rng.permutation(len(arr))
             write_permuted(out, arr, perm)
             state["n_out"] += len(arr)
@@ -793,6 +885,13 @@ def main(argv: list[str] | None = None) -> int:
                         "ワイルドカードも可)。出力には含め、同じ局面の score の集計にも使うが、"
                         "--dedup-result-prior の試合の勝率と game_result には使わない (先頭の説明を参照)。"
                         "ほかの入力と別に、ここにだけ書く")
+    p.add_argument("--lambda", dest="lam", type=float, default=None, metavar="L",
+                   help="学習 (BulletOu) の lambda。指定すると、学習で λ × 評価値の勝率 + (1 − λ) × 勝敗 を計算したときに"
+                        "ちょうど狙った勝率になるよう、score と game_result の組を置き換える (先頭の説明を参照)。"
+                        "0.5 以上 1 未満。--dedup-scale も学習の wrm_target_scaling と同じ値で指定する")
+    p.add_argument("--lambda-scope", choices=["both", "dup", "eval-only"], default="both",
+                   help="--lambda を適用する局面。dup=試合の勝率を混ぜた重複局面 (--dedup-result-prior が必要), "
+                        "eval-only=実際の対局のレコードがない --eval-only の局面, both=両方")
     p.add_argument("--force", action="store_true", help="出力ファイルが既にあっても上書きする")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
@@ -824,6 +923,20 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--dedup-result-prior は --dedup-mode mean / trimmed / median と組み合わせてください")
     if not 0.0 <= args.dedup_trim < 50.0:
         raise SystemExit("--dedup-trim は 0 以上 50 未満で指定してください")
+    lam_dup = lam_eo = False
+    if args.lam is not None:
+        if not 0.5 <= args.lam < 1.0:
+            raise SystemExit("--lambda は 0.5 以上 1 未満で指定してください (1.0 なら学習で勝敗を使わないので不要です)")
+        if args.dedup_scale is None:
+            raise SystemExit("--lambda には --dedup-scale (学習の wrm_target_scaling と同じ値) も指定してください")
+        lam_dup = args.lambda_scope in ("both", "dup") and args.dedup_result_prior > 0
+        lam_eo = args.lambda_scope in ("both", "eval-only") and bool(eval_only)
+        if args.lambda_scope in ("both", "dup") and args.dedup_result_prior <= 0:
+            log.warning("--dedup-result-prior がないので、--lambda は重複局面には何もしません")
+        if args.lambda_scope in ("both", "eval-only") and not eval_only:
+            log.warning("--eval-only の入力がないので、--lambda は eval-only の局面には何もしません")
+        if not (lam_dup or lam_eo):
+            raise SystemExit("--lambda を適用する局面がありません (--lambda-scope と、--dedup-result-prior / --eval-only を確認してください)")
     if args.dedup_scale is None:
         if args.dedup_space == "winrate" or args.dedup_result_prior > 0:
             log.warning("--dedup-scale が指定されていないので 600 を使います。psv_fit_scale.py で測った S "
@@ -834,6 +947,10 @@ def main(argv: list[str] | None = None) -> int:
     seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(8), "little")
     dedup: DedupFn | None = None
     mate_stats: dict[str, int] = {}
+    lam_stats: dict[str, int] = {}
+    lam_eval: LambdaFn | None = None
+    if lam_eo:
+        lam_eval = functools.partial(apply_lambda_eval_only, lam=args.lam, scale=args.dedup_scale, stats=lam_stats)
     if args.dedup or args.dedup_mode is not None:
         mode = args.dedup_mode or "first"
         # 勝敗の無作為抽出には、並べ替えとは別の乱数列を使う (同じ seed なら並べ替えの結果は以前と変わらない)
@@ -842,7 +959,8 @@ def main(argv: list[str] | None = None) -> int:
                                   space=args.dedup_space, scale=args.dedup_scale,
                                   mate_conflict=args.dedup_mate_conflict,
                                   result_prior=args.dedup_result_prior, stats=mate_stats,
-                                  result_mode=args.dedup_result, rng=result_rng, eval_only=bool(eval_only))
+                                  result_mode=args.dedup_result, rng=result_rng, eval_only=bool(eval_only),
+                                  lam=args.lam if lam_dup else None, lam_stats=lam_stats)
         desc = mode
         if mode == "trimmed":
             desc += f" {args.dedup_trim:g}%"
@@ -853,9 +971,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.dedup_result_prior > 0:
             desc += f" 試合の勝率を混ぜる K={args.dedup_result_prior:g}"
         log.info("重複のまとめ方: %s", desc)
-        if args.dedup_result_prior > 0:
+        if args.dedup_result_prior > 0 and not lam_dup:
             log.info("注意: --dedup-result-prior で重複局面の score に試合の勝率が入るので、学習は λ=1.0 "
-                     "(勝敗項なし) を勧めます。λ<1 だと試合の結果を二重に使います")
+                     "(勝敗項なし) を勧めます。λ<1 だと試合の結果を二重に使います "
+                     "(--lambda を付けると、λ<1 でも二重にならないようにできます)")
+    if args.lam is not None:
+        where = " と ".join(x for x, on in (("試合の勝率を混ぜた重複局面", lam_dup), ("--eval-only の局面", lam_eo)) if on)
+        log.info("λ を見越した score: %s を、学習 (lambda=%g, wrm_target_scaling=%g, offset 0) の目標値が"
+                 "狙った勝率になる score と勝敗の組にします。学習の設定はこの値と同じにしてください",
+                 where, args.lam, args.dedup_scale)
     if output.suffix.lower() == ".hcpe":
         raise SystemExit("出力の拡張子が .hcpe だと tatara が HCPE として読むので、別の拡張子にしてください")
 
@@ -879,7 +1003,7 @@ def main(argv: list[str] | None = None) -> int:
         #  だった。今の版は約 1.3 倍と約 2.9 倍なので、この倍率には余裕がある)
         factor = 4 if dedup is not None else 3
         if total_bytes * factor <= mem:
-            n_in, n_out = shuffle_in_memory(inputs, counts, tmp_out, rng, dedup, eval_only)
+            n_in, n_out = shuffle_in_memory(inputs, counts, tmp_out, rng, dedup, eval_only, lam_eval)
         else:
             # 1 バケットの処理でも上と同じ倍率のメモリを使うので、1 バケットを mem / factor 以下にする
             n_buckets = max(2, math.ceil(total_bytes * factor / mem))
@@ -896,7 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
             log.info("外部シャッフル: %d バケット (1 バケット約 %.0f MiB), 一時ディレクトリ %s",
                      n_buckets, total_bytes / n_buckets / 2**20, tmpdir)
             n_in, n_out = shuffle_external(inputs, counts, tmp_out, rng, dedup, seed, n_buckets,
-                                           chunk_records, tmpdir, eval_only, budget_records)
+                                           chunk_records, tmpdir, eval_only, budget_records, lam_eval)
         os.replace(tmp_out, output)
     except MemoryError:
         tmp_out.unlink(missing_ok=True)
@@ -926,6 +1050,10 @@ def main(argv: list[str] | None = None) -> int:
             if "result_mixed" in mate_stats:
                 msg += (f"  勝ちと負けの両方を含む重複局面 {mate_stats['result_mixed']} "
                         f"(勝敗は {args.dedup_result} で決定)")
+    if args.lam is not None:
+        n_lam = lam_stats.get("dup", 0) + lam_stats.get("eval_only", 0)
+        msg += (f"  λ を見越した score {n_lam} 局面 (重複局面 {lam_stats.get('dup', 0)}、"
+                f"--eval-only {lam_stats.get('eval_only', 0)}。うち勝敗を引き分けにした {lam_stats.get('draw', 0)})")
     log.info(msg)
     return 0
 
