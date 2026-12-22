@@ -966,7 +966,7 @@ floodgate の棋譜やプロの棋譜など、手持ちの棋譜 (KIF / KIFU / K
 ```bat
 rem フォルダの中の棋譜をすべて (サブフォルダも) 変換する
 python C:\ShogiScripts\PsvTools\kifu_convert.py D:\kifu\floodgate --to psv kifujsonl -o work ^
-  --drop-scores --dedup-games --min-moves 30 --jobs 8
+  --drop-scores --dedup-games --min-moves 30 --hirate-only --skip-reason time_loss,illegal,perpetual_check --jobs 8
 rem → work\games.psv と work\games.jsonl
 
 rem 評価値を入れる (勝敗は棋譜のまま残す。同じ局面も対局ごとに残すので --no-dedup)
@@ -983,6 +983,34 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py work\games.psv --output games_sco
 - 勝敗は「まで77手で先手の勝ち」の行、終局の指し手 (投了・詰みなど)、CSA の `%TORYO` や floodgate の `'summary:` 行から決めます。
   表記と盤面の勝敗が食い違う対局は、最後に数と例を表示します。中断など勝敗の分からない対局は書きません (`--unknown-result draw` で引き分けとして書けます)。
 - floodgate なら `--min-rate 3500` で、両者のレーティングが 3500 以上の対局だけにできます。
+- `--hirate-only` で、駒落ちの対局と、駒が 40 枚そろっていない局面 (詰将棋など) から始まる対局を書きません。
+  駒落ちは手合割の行だけでなく局面からも判断します (平手なら何手目でも盤と持ち駒の駒は 40 枚、駒落ちなら何手目でも 40 枚より少ないため)。
+  そのため、psv などの途中の局面から始まる平手の対局は残ります。平手の初期局面から始まる対局だけにするなら `--hirate-start-only`
+  (局面指定や途中から始まる対局も書きません)。書かなかった対局は、最後に手合割ごとに数を表示します。
+- 圧縮ファイル (`.zip` / `.7z` / `.tar` / `.tar.gz` / `.tgz` / `.tar.bz2` / `.tar.xz`) は、展開せずにそのまま入力にできます
+  (中の KIF / KIFU / KI2 / KI2U / CSA を中の順に読みます。7z は `pip install py7zr` が必要)。先頭から一度だけ展開しながら読むので、
+  floodgate の年ごとの棋譜のように小さなファイルが大量にあっても、ディスクに書き出しません。棋譜でないファイルは読まずに数だけ表示します。
+  フォルダの中の圧縮ファイルは読まないので、圧縮ファイルは入力に直接書くか、`D:\kifu\wdoor*.7z` のようにワイルドカードで指定します。
+- floodgate 向けの選び方:
+  - `--time-control 600-10F,300-10F` … 持ち時間 (棋戦名 `$EVENT:wdoor+floodgate-600-10F+…` の部分。なければファイル名から) がこれの対局だけ
+  - `--since 2025-01-01` / `--until 2025-11-30` … 対局日 (`$START_TIME`。なければ棋戦名やファイル名の日時) がこの範囲の対局だけ (両端を含む)
+  - `--players "EngineA*,EngineB"` / `--exclude-players "*_book,MyEngine*"` … 先手か後手の名前で選ぶ・除く (`*` と `?` が使えます。大文字と小文字は区別します)
+  - 持ち時間や対局日が分からない対局は、その条件を付けたときは書きません。
+  - 期間で学習用とテスト用を分けると、同じ対局が両方に入りません:
+
+```bat
+python C:\ShogiScripts\PsvTools\kifu_convert.py D:\kifu\wdoor2025.7z --to psv kifujsonl -o fg_train ^
+  --drop-scores --dedup-games --min-moves 30 --hirate-only --skip-reason time_loss,illegal,perpetual_check ^
+  --time-control 600-10F,300-10F --min-rate 3500 --exclude-players "*_book" --until 2025-11-30 --jobs 8
+python C:\ShogiScripts\PsvTools\kifu_convert.py D:\kifu\wdoor2025.7z --to psv kifujsonl -o fg_test ^
+  --drop-scores --dedup-games --min-moves 30 --hirate-only --skip-reason time_loss,illegal,perpetual_check ^
+  --time-control 600-10F,300-10F --min-rate 3500 --exclude-players "*_book" --since 2025-12-01 --jobs 8
+```
+
+- `--skip-reason time_loss,illegal,perpetual_check` で、時間切れ・反則・連続王手の千日手で終わった対局を書きません。
+  盤上の形勢と勝敗が合わない対局を、勝敗を教師に使う前に除くためのものです (`時間切れ,反則` のように日本語の名前でも書けます)。
+  終局理由は CSA の `%TIME_UP`・`%ILLEGAL_MOVE`、floodgate の `'summary:` の行、KIF の「切れ負け」「反則負け」などから決めます。
+  使える名前は `--help` を見てください。中断など勝敗が分からない対局は、もともと書きません (`--unknown-result`)。
   `--min-ply 16` のように付けると、16 手目より前の局面を psv / hcpe に書きません (pack は評価値なし、hcpe3 は候補手なしにします)。
 - 棋譜のコメントの評価値を使うときは `--drop-scores` を付けずに `--skip-no-score` を付けます (評価値のない局面を書きません)。
   ShogiGUI・将棋所・floodgate の評価値は、何も付けなくても読みます (floodgate の `'** 123` は先手から見た値)。

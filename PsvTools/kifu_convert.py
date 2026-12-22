@@ -26,6 +26,10 @@
   - 入力の一覧をファイルで渡すこともできる (--input-list。1 行に 1 つ、# から後ろは無視)。
   - 入力はファイル・フォルダ (中の対応する拡張子のファイルをすべて。サブフォルダも)・ワイルドカード。
     形式は拡張子で決める (--from で指定もできる)。ファイルの順は名前の順。
+  - 圧縮ファイル (.zip / .7z / .tar / .tar.gz / .tgz / .tar.bz2 / .tar.xz) は展開せずに、中の KIF / KIFU / KI2 / KI2U / CSA を
+    中の順に読む (floodgate の年ごとの棋譜など。7z は pip install py7zr が必要)。圧縮ファイルは先頭から一度だけ展開しながら
+    読むので、ファイルが大量でもディスクに書き出さない。表示や JSONL の source は「圧縮ファイル::中のファイル」。
+    フォルダの中の圧縮ファイルは読まない (圧縮ファイルは入力に直接書くか、ワイルドカードで)。
   - kif / kifu / ki2 / ki2u / csa は 1 局 1 ファイル。入力が 1 局だけの棋譜ファイルなら同じ名前
     (game.csa → game.kif)、1 ファイルに何局もあるなら「名前_2」「名前_3」…、それ以外の入力は game000001 から
     (kifujsonl の入力は JSONL の局番号)。同じ名前のファイルがあれば書かない (--force で上書き)。
@@ -38,6 +42,15 @@
 選ぶ・削る (--help の「選び方」)
   --dedup-games       同じ指し手の対局を 1 局だけにする (既定はすべて書く)
   --min-moves N       N 手未満の対局を書かない
+  --hirate-only       平手の対局だけ書く (駒落ちと、駒が 40 枚そろっていない局面から始まる対局を書かない。
+                      駒の数で決めるので、psv などの途中の局面から始まる平手の対局は残る)
+  --hirate-start-only 平手の初期局面から始まる対局だけ書く (局面指定・途中から始まる対局も書かない)
+  --time-control T,.. floodgate の持ち時間 (棋戦名の「floodgate-600-10F」の「600-10F」) がこれの対局だけ書く
+  --since / --until   対局日 (開始日時。なければ棋戦名やファイル名の日時) がこの範囲の対局だけ書く (両端を含む)
+  --players P,...     先手か後手の名前がこれに合う対局だけ書く (* と ? が使える)
+  --exclude-players P,...  先手か後手の名前がこれに合う対局は書かない
+  --skip-reason R,... この終局理由の対局を書かない (例: time_loss,illegal,perpetual_check = 時間切れ・反則・
+                      連続王手の千日手。盤上の形勢と勝敗が合わない対局を除く)
   --min-rate R        CSA の black_rate / white_rate (floodgate) が両方 R 以上の対局だけ書く
   --min-ply N         教師の形式に書く局面を N 手目から (既定 1 = 開始局面から。hcpe3 は候補手なし、pack は評価値なしにする)
   --skip-no-score     評価値のない局面を psv / hcpe に書かない
@@ -121,15 +134,21 @@ from __future__ import annotations
 
 import argparse
 import collections
+import fnmatch
 import glob
 import hashlib
+import io
 import itertools
 import json
 import logging
+import queue
 import re
 import struct
 import sys
+import tarfile
+import threading
 import time
+import zipfile
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -183,6 +202,22 @@ REASON_JA = {"resign": "投了", "mate": "詰み", "time_loss": "時間切れ", 
              "repetition": "千日手", "perpetual_check": "連続王手の千日手", "jishogi": "持将棋", "max_moves": "最大手数",
              "draw": "引き分け", "abort": "中断", "unknown": "不明"}
 
+REASON_OF_NAME = {**{k: k for k in REASON_JA}, **{v: k for k, v in REASON_JA.items()}}  # --skip-reason の名前 → 終局理由
+
+
+def parse_reasons(text: str) -> set[str]:
+    """--skip-reason の「time_loss,illegal」「時間切れ,反則」などを終局理由の集合にする。"""
+    out = set()
+    for w in re.split(r"[,、\s]+", text.strip()):
+        if not w:
+            continue
+        if w not in REASON_OF_NAME:
+            raise SystemExit(f"--skip-reason の {w} が分かりません。使えるもの: "
+                             + ", ".join(f"{k} ({v})" for k, v in REASON_JA.items()))
+        out.add(REASON_OF_NAME[w])
+    return out
+
+
 HANDICAP_SFENS = {
     "平手": STARTPOS,
     "香落ち": "lnsgkgsn1/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
@@ -202,6 +237,68 @@ HANDICAP_SFENS = {
     "十枚落ち": "4k4/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
 }
 HANDICAP_OF = {v.rsplit(" ", 1)[0]: k for k, v in HANDICAP_SFENS.items()}  # 手数を除いた SFEN → 手合割
+
+
+RE_FG_TIME = re.compile(r"floodgate-(\d+-\d+F?)(?:\+|$)")
+RE_DATE = re.compile(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})")
+RE_STAMP = re.compile(r"(?<!\d)(20\d{2})(\d{2})(\d{2})\d{6}(?!\d)")
+
+
+def game_time_control(g: KGame) -> str | None:
+    """floodgate の持ち時間 (「300-10F」など)。棋戦名 ($EVENT:wdoor+floodgate-300-10F+…) か、なければファイル名から。"""
+    for k, v in g.headers:
+        if k == "棋戦" and (m := RE_FG_TIME.search(v)):
+            return m.group(1)
+    m = RE_FG_TIME.search(Path(g.source.split("::")[-1]).stem.replace("_", "+"))
+    return m.group(1) if m else None
+
+
+def game_date(g: KGame) -> str | None:
+    """対局日 (「2026-12-17」)。開始日時 ($START_TIME)・対局日、なければ棋戦名やファイル名の 14 けたの日時から。"""
+    for k, v in g.headers:
+        if k in ("開始日時", "対局日") and (m := RE_DATE.search(v)):
+            return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    for text in [v for k, v in g.headers if k == "棋戦"] + [g.source]:
+        if (m := RE_STAMP.search(text)):
+            return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    return None
+
+
+def parse_day(text: str | None, opt: str) -> str | None:
+    """--since / --until の「2025-01-01」「2025/1/1」「20250101」を「2025-01-01」にする。"""
+    if not text:
+        return None
+    m = RE_DATE.fullmatch(text.strip()) or re.fullmatch(r"(\d{4})(\d{2})(\d{2})", text.strip())
+    if not m:
+        raise SystemExit(f"{opt} の日付 {text} が読めません (2025-01-01 のように書いてください)")
+    return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+
+
+def split_list(text: str | None) -> list[str]:
+    return [w for w in re.split(r"[,、\s]+", text.strip()) if w] if text else []
+
+
+def start_kind(sfen: str) -> str:
+    """開始局面の種類 (--hirate-only / --hirate-start-only)。
+    "hirate" (平手の初期局面)、"handicap:<手合割>" (駒落ちの初期局面)、"pieces" (盤と持ち駒の駒が 40 枚でない局面:
+    駒落ちの途中の局面・詰将棋など)、"start" (駒は 40 枚あるが平手の初期局面でない局面: 局面指定・途中から始まる対局)。
+    ふつうの対局では取った駒は持ち駒になるので、平手なら何手目でも駒は 40 枚、駒落ちなら何手目でも 40 枚より少ない。"""
+    base = sfen.rsplit(" ", 1)[0]
+    name = HANDICAP_OF.get(base)
+    if name == "平手":
+        return "hirate"
+    if name is not None:
+        return "handicap:" + name
+    board, _, hand = (sfen.split() + ["", "", ""])[:3]
+    n = sum(1 for c in board if c.isalpha())
+    num = ""
+    for c in "" if hand == "-" else hand:
+        if c.isdigit():
+            num += c
+        else:
+            n += int(num or 1)
+            num = ""
+    return "start" if n == 40 else "pieces"
 
 # KIF のヘッダ ↔ CSA の $ の項目
 KIF_TO_CSA = {"開始日時": "$START_TIME", "終了日時": "$END_TIME", "棋戦": "$EVENT", "場所": "$SITE",
@@ -296,6 +393,7 @@ def guess_reason(g: KGame, board, moved: bool) -> None:
 
 NOTE_TEXT = {
     # 読むとき
+    "in_archive_other": "圧縮ファイルの中の、棋譜 (KIF / KIFU / KI2 / KI2U / CSA) でないファイル (読まなかった)",
     "in_split": "局面がつながらないので別の対局に分けた (psv / hcpe)",
     "in_reason_guessed": "終局理由がないので最後の局面から推し量った",
     "in_ply_assumed": "手数がないので開始局面を 1 手目とした",
@@ -359,7 +457,7 @@ class Report:
             items = [(k, n) for (w, k), n in self.counts.items() if w == where]
             unit = lambda k: "局面" if k.startswith(("score", "minply")) or k in ("in_result_mismatch", "in_comment_score",
                                                                             "play_as_score") \
-                else "局"
+                else "ファイル" if k == "in_archive_other" else "局"
             head = "入力" if where == "in" else f"→ {where}"
             out.append(f"  {head}:")
             out += [f"    {NOTE_TEXT.get(k, k)}: {n:,} {unit(k)}" for k, n in items]
@@ -1857,8 +1955,10 @@ def read_pack(path: Path, cfg: argparse.Namespace, rep: Report) -> Iterator[KGam
         yield g
 
 
-def read_text_kifu(path: Path, kind: str, cfg: argparse.Namespace, rep: Report) -> Iterator[KGame]:
-    text = decode_text(path.read_bytes(), cfg.encoding_in)
+def read_text_kifu(path: Path | str, kind: str, cfg: argparse.Namespace, rep: Report,
+                   data: bytes | None = None) -> Iterator[KGame]:
+    """KIF / KIFU / KI2 / KI2U / CSA を読む。data があればそれを (圧縮ファイルの中のファイル。path は表示用の名前)。"""
+    text = decode_text(Path(path).read_bytes() if data is None else data, cfg.encoding_in)
     parser = {"kif": parse_kif, "kifu": parse_kif, "ki2": parse_ki2, "ki2u": parse_ki2, "csa": parse_csa}[kind]
     for g in parser(text, str(path), cfg, rep):
         if g.error is not None:
@@ -2635,6 +2735,11 @@ class Rendered:
 STATUS_NAMES = {
     "error": "読めなかった (最初の手から読めない・非合法手の後にも指し手が続く)",
     "short": "手数が --min-moves より少ない",
+    "pieces": "開始局面の駒が 40 枚でない (駒落ちの途中の局面・詰将棋など。--hirate-only)",
+    "start": "開始局面が平手の初期局面でない (局面指定・途中から始まる対局。--hirate-start-only)",
+    "time_control": "持ち時間が --time-control にない (棋戦名から持ち時間が分からない対局も)",
+    "date": "対局日が --since / --until の範囲にない (対局日が分からない対局も)",
+    "player": "対局者が --players / --exclude-players の条件に合わない",
     "rate": "レーティングが --min-rate より低い (または書いていない)",
     "broken:chain": "壊れた対局: gamePly が続いているのに局面がつながらない (局面の抜けなど)",
     "broken:move0": "壊れた対局: 指し手が 0 の局面が最後以外にある",
@@ -2675,12 +2780,33 @@ def render(g: KGame, cfg: argparse.Namespace) -> Rendered:
     if g.broken and cfg.broken == "drop":
         r.status = "broken:" + g.broken
         return r
+    if cfg.hirate_only or cfg.hirate_start_only:
+        kind = start_kind(g.sfen)
+        if kind != "hirate" and (cfg.hirate_start_only or kind != "start"):
+            r.status = kind
+            return r
+    if g.reason in cfg.skip_reasons:
+        r.status = "reason:" + g.reason
+        return r
     if len(g.moves) < cfg.min_moves:
         r.status = "short"
         return r
     if cfg.min_rate is not None and not all(x is not None and x >= cfg.min_rate for x in g.rates):
         r.status = "rate"
         return r
+    if cfg.time_controls and game_time_control(g) not in cfg.time_controls:
+        r.status = "time_control"
+        return r
+    if cfg.since or cfg.until:
+        d = game_date(g)
+        if d is None or (cfg.since and d < cfg.since) or (cfg.until and d > cfg.until):
+            r.status = "date"
+            return r
+    if cfg.players or cfg.exclude_players:
+        match = lambda pats: any(n and any(fnmatch.fnmatchcase(n, x) for x in pats) for n in g.names)
+        if (cfg.players and not match(cfg.players)) or (cfg.exclude_players and match(cfg.exclude_players)):
+            r.status = "player"
+            return r
     if not g.names[0] and cfg.black_name:
         g.names[0] = cfg.black_name
     if not g.names[1] and cfg.white_name:
@@ -2803,9 +2929,12 @@ def convert_unit(unit: tuple, cfg: argparse.Namespace) -> tuple[list[Rendered], 
     files, start, stop = unit
     rep = Report()
     out: list[Rendered] = []
-    for path, kind in files:
+    for ent in files:
+        path, kind = ent[0], ent[1]
         try:
-            for g in read_games(Path(path), kind, cfg, rep, start, stop):
+            games = (read_text_kifu(path, kind, cfg, rep, ent[2]) if len(ent) == 3  # 圧縮ファイルの中のファイル
+                     else read_games(Path(path), kind, cfg, rep, start, stop))
+            for g in games:
                 out.append(render(g, cfg))
         except (OSError, KifuError) as e:
             out.append(Rendered(source=str(path), status="error", error=str(e)))
@@ -2930,6 +3059,139 @@ class Outputs:
 # ---------------------------------------------------------------------------
 
 
+ARCHIVE_SUFFIXES = (".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
+ARCHIVE_BATCH_FILES = 200  # 圧縮ファイルの中のファイルを、この数ずつ (または下の大きさずつ) まとめて子プロセスに渡す
+ARCHIVE_BATCH_BYTES = 8 << 20
+
+
+def is_archive(p: Path) -> bool:
+    return p.name.lower().endswith(ARCHIVE_SUFFIXES)
+
+
+def iter_7z(path: Path) -> Iterator[tuple[str, bytes]]:
+    """7z の中のファイルを、圧縮ファイルの中の順に (名前, 中身) で返す (一度だけ先頭から展開する)。"""
+    try:
+        import py7zr
+        import py7zr.io
+    except ImportError:
+        raise SystemExit("7z を読むには py7zr が必要です (pip install py7zr)。"
+                         "入れられないときは 7-Zip などで zip に詰め直してください") from None
+    items: queue.Queue = queue.Queue(maxsize=64)
+    done = object()
+    errors: list[BaseException] = []
+
+    class Writer(py7zr.io.Py7zIO):
+        def __init__(self, name: str) -> None:
+            self.name, self.buf, self.sent = name, io.BytesIO(), False
+
+        def write(self, b: bytes | bytearray) -> int:
+            return self.buf.write(b)
+
+        def read(self, size: int | None = None) -> bytes:
+            return self.buf.read(size)
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            return self.buf.seek(offset, whence)
+
+        def flush(self) -> None:
+            pass
+
+        def size(self) -> int:
+            return self.buf.getbuffer().nbytes
+
+        def close(self) -> None:  # 1 ファイルの展開が終わった (py7zr 1.1 以降。それより前は次のファイルの開始で渡す)
+            if not self.sent:
+                self.sent = True
+                items.put((self.name, self.buf.getvalue()))
+
+    class Factory(py7zr.io.WriterFactory):
+        def __init__(self) -> None:
+            self.last: Writer | None = None
+
+        def create(self, filename: str) -> Writer:
+            if self.last is not None:
+                self.last.close()
+            self.last = Writer(filename)
+            return self.last
+
+    def work() -> None:
+        f = Factory()
+        try:
+            with py7zr.SevenZipFile(path, mode="r") as z:
+                names = z.getnames()
+                good = [n for n in names if n.strip("./\\")]  # 「.」だけの名前は py7zr が展開を断るので除く
+                if len(good) == len(names):
+                    z.extractall(factory=f)
+                else:
+                    z.extract(targets=good, factory=f)
+            if f.last is not None:
+                f.last.close()
+        except BaseException as e:  # noqa: BLE001 (呼び出し側で投げ直す)
+            errors.append(e)
+        finally:
+            items.put(done)
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    while (item := items.get()) is not done:
+        yield item
+    t.join()
+    if errors:
+        raise KifuError(f"{path} を展開できません: {errors[0]}")
+
+
+def iter_archive(path: Path) -> Iterator[tuple[str, bytes]]:
+    """zip / tar (.gz / .bz2 / .xz) / 7z の中のファイルを、中の順に (名前, 中身) で返す。ディレクトリは返さない。"""
+    name = path.name.lower()
+    try:
+        if name.endswith(".zip"):
+            with zipfile.ZipFile(path) as z:
+                for info in z.infolist():
+                    if info.is_dir():
+                        continue
+                    member = info.filename
+                    if not info.flag_bits & 0x800:  # UTF-8 の印がない名前は Windows の zip ならたいてい cp932
+                        try:
+                            member = member.encode("cp437").decode("cp932")
+                        except (UnicodeEncodeError, UnicodeDecodeError):
+                            pass
+                    yield member, z.read(info)
+        elif name.endswith(".7z"):
+            yield from iter_7z(path)
+        else:
+            with tarfile.open(path, mode="r|*") as t:  # 先頭から順に読む (.tar.gz などを何度も展開しない)
+                for m in t:
+                    if m.isfile() and (f := t.extractfile(m)) is not None:
+                        yield m.name, f.read()
+    except (zipfile.BadZipFile, tarfile.TarError, EOFError, OSError) as e:
+        raise KifuError(f"{path} を読めません: {e}") from e
+
+
+def archive_units(path: Path, fmt: str | None, rep: Report) -> Iterator[tuple]:
+    """圧縮ファイルの中の棋譜を、--jobs で並べて処理する単位にして返す (中身ごと渡す)。"""
+    batch: list[tuple[str, str, bytes]] = []
+    size = 0
+    members = iter_archive(path)
+    while True:
+        try:
+            member, data = next(members)
+        except StopIteration:
+            break
+        except KifuError as e:
+            raise SystemExit(str(e)) from None
+        kind = fmt or EXT_FORMAT.get(Path(member).suffix.lower())
+        if kind not in KIFU_TEXT:
+            rep.add("in", "in_archive_other")
+            continue
+        batch.append((f"{path}::{member}", kind, data))  # 表示用の名前は「圧縮ファイル::中のファイル」
+        size += len(data)
+        if len(batch) >= ARCHIVE_BATCH_FILES or size >= ARCHIVE_BATCH_BYTES:
+            yield batch, 0, None
+            batch, size = [], 0
+    if batch:
+        yield batch, 0, None
+
+
 def collect_inputs(paths: list[Path], fmt: str | None, list_files: list[Path] | None = None) -> list[tuple[Path, str]]:
     names: list[Path] = list(paths)
     for lf in list_files or []:
@@ -2951,6 +3213,9 @@ def collect_inputs(paths: list[Path], fmt: str | None, list_files: list[Path] | 
         else:
             raise SystemExit(f"入力がありません: {p}")
         for f in files:
+            if is_archive(f):
+                out.append((f, "archive"))
+                continue
             kind = fmt or EXT_FORMAT.get(f.suffix.lower())
             if kind is None:
                 raise SystemExit(f"{f} の形式が分かりません (拡張子 {f.suffix})。--from で指定してください")
@@ -2971,19 +3236,24 @@ def check_unshuffled(path: Path, kind: str, cfg: argparse.Namespace) -> None:
                          f"{records / games:.2f} 局面)。シャッフルしたファイルは対局の区切りがわからないので変換できません")
 
 
-def plan_units(inputs: list[tuple[Path, str]], cfg: argparse.Namespace) -> list[tuple]:
-    """--jobs で並べて処理する単位。棋譜ファイルはいくつかずつ、psv は対局の切れ目 (gamePly が減る所) で
-    --chunk レコードずつに分ける。それ以外の形式はファイル 1 つが 1 単位。"""
-    units: list[tuple] = []
-    text = [(str(p), k) for p, k in inputs if k in KIFU_TEXT]
-    batch = max(1, min(200, len(text) // max(1, cfg.jobs * 8)))
-    i_text = 0
+def plan_units(inputs: list[tuple[Path, str]], cfg: argparse.Namespace, rep: Report) -> Iterator[tuple]:
+    """--jobs で並べて処理する単位を、入力の順に返す。棋譜ファイルはいくつかずつ、psv は対局の切れ目 (gamePly が減る所) で
+    --chunk レコードずつ、圧縮ファイルは中の棋譜をいくつかずつ (中身ごと) に分ける。それ以外の形式はファイル 1 つが 1 単位。"""
+    n_text = sum(1 for _, k in inputs if k in KIFU_TEXT)
+    batch = max(1, min(200, n_text // max(1, cfg.jobs * 8)))
+    cur: list[tuple[str, str]] = []
     for p, kind in inputs:
         if kind in KIFU_TEXT:
-            if i_text % batch == 0:
-                units.append(([], 0, None))
-            units[-1][0].append((str(p), kind))
-            i_text += 1
+            cur.append((str(p), kind))
+            if len(cur) >= batch:
+                yield cur, 0, None
+                cur = []
+            continue
+        if cur:
+            yield cur, 0, None
+            cur = []
+        if kind == "archive":
+            yield from archive_units(p, cfg.fmt_from, rep)
             continue
         if kind == "psv" and cfg.jobs > 1:
             n = p.stat().st_size // PSV_STRUCT.size
@@ -2997,20 +3267,29 @@ def plan_units(inputs: list[tuple[Path, str]], cfg: argparse.Namespace) -> list[
                     seg = np.asarray(ply[stop - 1:nxt])
                     hit = np.flatnonzero(seg[1:] <= seg[:-1])
                     stop = stop + int(hit[0]) if len(hit) else nxt
-                units.append(([(str(p), kind)], start, stop))
+                yield [(str(p), kind)], start, stop
                 start = stop
             continue
-        units.append(([(str(p), kind)], 0, None))
-    return units
+        yield [(str(p), kind)], 0, None
+    if cur:
+        yield cur, 0, None
 
 
 EPILOG = r"""
 用途ごとの例 (python C:\ShogiScripts\PsvTools\kifu_convert.py ... のように実行する)
 
   手持ちの棋譜 (floodgate など) を学習用の PSV にする (評価値はあとで psv_rescore.py で入れる)
-    kifu_convert.py D:\kifu\floodgate --to psv kifujsonl -o work --drop-scores --dedup-games --min-moves 30 --jobs 8
+    kifu_convert.py D:\kifu\floodgate --to psv kifujsonl -o work --drop-scores --dedup-games --min-moves 30 --hirate-only ^
+      --skip-reason time_loss,illegal,perpetual_check --jobs 8
     → work\games.psv (評価値 0) と work\games.jsonl (psv と組。psv_check.py --kifu などに使える)
     psv_rescore.py work\games.psv --output games_scored.psv --engine ... --depth 8 --no-dedup --keep-result
+
+  floodgate の年ごとの圧縮ファイルから、持ち時間・期間・レーティングを選んで学習用とテスト用に分ける
+    kifu_convert.py D:\kifu\wdoor2025.7z --to psv kifujsonl -o fg_train --drop-scores --dedup-games --min-moves 30 ^
+      --hirate-only --skip-reason time_loss,illegal,perpetual_check --time-control 600-10F,300-10F --min-rate 3500 ^
+      --until 2025-11-30 --exclude-players "*_book" --jobs 8
+    kifu_convert.py D:\kifu\wdoor2025.7z --to psv kifujsonl -o fg_test ...同じ条件... --since 2025-12-01 --jobs 8
+    → 11 月までを学習用、12 月をテスト用にする (同じ対局が両方に入らない)。どちらも psv_rescore.py で評価値を入れる
 
   floodgate の強い対局だけを、棋譜のコメントの評価値 (「'** 123」) つきで PSV にする
     kifu_convert.py D:\kifu\floodgate --to psv -o fg.psv --min-rate 3500 --skip-no-score --dedup-games --jobs 8
@@ -3092,6 +3371,27 @@ def main(argv: list[str] | None = None) -> int:
                    help="kifujsonl の入力から、この局番号の対局だけを変換する (何回でも)")
     g = p.add_argument_group("選び方")
     g.add_argument("--min-moves", type=int, default=0, help="手数がこれより少ない対局は書かない")
+    g.add_argument("--hirate-only", action="store_true",
+                   help="平手の対局だけ書く。駒落ち (手合割・局面から判断) と、駒が 40 枚そろっていない局面 (詰将棋など) から"
+                        "始まる対局を書かない。平手の途中の局面から始まる対局 (psv などの途中から書いた対局) は書く")
+    g.add_argument("--hirate-start-only", action="store_true",
+                   help="平手の初期局面 (先手番) から始まる対局だけ書く (--hirate-only に加えて、局面指定や途中から始まる対局も書かない)")
+    g.add_argument("--skip-reason", default="", metavar="理由,...",
+                   help="この終局理由の対局を書かない (コンマ区切り)。time_loss (時間切れ), illegal (反則), "
+                        "perpetual_check (連続王手の千日手), declaration (入玉宣言), repetition (千日手), jishogi (持将棋), "
+                        "max_moves (最大手数), draw (引き分け), resign (投了), mate (詰み)。日本語の名前でもよい。"
+                        "例: --skip-reason time_loss,illegal,perpetual_check")
+    g.add_argument("--time-control", default="", metavar="300-10F,...",
+                   help="floodgate の持ち時間 (棋戦名の「floodgate-300-10F」の部分。なければファイル名から) がこれの対局だけ書く "
+                        "(コンマ区切り)。持ち時間が分からない対局は書かない")
+    g.add_argument("--since", default=None, metavar="2025-01-01",
+                   help="対局日 (開始日時・対局日。なければ棋戦名やファイル名の日時) がこの日以降の対局だけ書く。分からない対局は書かない")
+    g.add_argument("--until", default=None, metavar="2025-12-31",
+                   help="対局日がこの日以前 (この日を含む) の対局だけ書く。分からない対局は書かない")
+    g.add_argument("--players", default="", metavar="名前,...",
+                   help="先手か後手の名前がこれに合う対局だけ書く (コンマ区切り。* と ? が使える。大文字と小文字は区別する)")
+    g.add_argument("--exclude-players", default="", metavar="名前,...",
+                   help="先手か後手の名前がこれに合う対局は書かない (例: --exclude-players \"*_book,MyEngine*\")")
     g.add_argument("--min-rate", type=float, default=None,
                    help="CSA の「'black_rate:」「'white_rate:」(floodgate) で、両者のレーティングがこれ以上の対局だけ書く")
     g.add_argument("--dedup-games", action="store_true", help="同じ対局 (開始局面と指し手がすべて同じ) は 1 つだけ書く")
@@ -3116,6 +3416,12 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--chunk", type=int, default=1_000_000, help="--jobs で psv を分けるときの 1 まとまりのレコード数")
     cfg = p.parse_args(argv)
     cfg.formats = list(dict.fromkeys(cfg.to))
+    cfg.skip_reasons = parse_reasons(cfg.skip_reason)
+    cfg.time_controls = set(split_list(cfg.time_control))
+    cfg.since, cfg.until = parse_day(cfg.since, "--since"), parse_day(cfg.until, "--until")
+    if cfg.since and cfg.until and cfg.since > cfg.until:
+        raise SystemExit("--since が --until より後です")
+    cfg.players, cfg.exclude_players = split_list(cfg.players), split_list(cfg.exclude_players)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     if cshogi is None:
         raise SystemExit("cshogi が必要です (pip install cshogi。AVX2 のない CPU では cshogi パッチ版)")
@@ -3136,7 +3442,9 @@ def main(argv: list[str] | None = None) -> int:
     kinds = collections.Counter(k for _, k in inputs)
     log.info("入力: %d ファイル (%s) → %s", len(inputs), ", ".join(f"{k} {n}" for k, n in kinds.items()),
              ", ".join(f"{f} ({outs.paths.get(f) or outs.dir})" for f in outs.formats))
-    units = plan_units(inputs, cfg)
+    units = plan_units(inputs, cfg, rep)
+    first = list(itertools.islice(units, 2))  # 2 単位以上あるときだけ子プロセスを使う
+    units = itertools.chain(first, units)
     t0 = last = time.monotonic()
     ok = False
 
@@ -3152,7 +3460,7 @@ def main(argv: list[str] | None = None) -> int:
             log.info("%s 局を読みました (%.0f 秒)", f"{outs.read:,}", last - t0)
 
     try:
-        if cfg.jobs > 1 and len(units) > 1:
+        if cfg.jobs > 1 and len(first) > 1:
             with ProcessPoolExecutor(min(cfg.jobs, 61)) as ex:
                 pending: collections.deque = collections.deque()
                 it = iter(units)
@@ -3174,7 +3482,10 @@ def main(argv: list[str] | None = None) -> int:
         extra = f" ({outs.positions[fmt]:,} 局面)" if fmt in ("psv", "hcpe", "hcpe3", "pack") else ""
         log.info("  %s: %s 局%s → %s", fmt, f"{outs.written[fmt]:,}", extra, outs.paths.get(fmt) or outs.dir)
     for k, n in outs.status.items():
-        log.info("  書かなかった: %s %s 局%s", STATUS_NAMES.get(k, k), f"{n:,}",
+        name = STATUS_NAMES.get(k) or (f"駒落ち ({k.split(':', 1)[1]}。--hirate-only)" if k.startswith("handicap:") else
+                                       f"終局理由が{REASON_JA.get(k.split(':', 1)[1], k)} (--skip-reason)"
+                                       if k.startswith("reason:") else k)
+        log.info("  書かなかった: %s %s 局%s", name, f"{n:,}",
                  " (つながる所ごとに数えた数。--broken split で分けて書く)" if k.startswith("broken") else "")
     if outs.games:
         log.info("  勝敗: 先手勝ち %s / 後手勝ち %s / 引き分け %s%s", f"{outs.results['black']:,}",
