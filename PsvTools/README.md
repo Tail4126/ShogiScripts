@@ -743,6 +743,7 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine sampling\YaneuraOu.e
 | `SearchTreeSampleQuiet` | `false` | 手番側に得をする駒取り (SEE が 0 より大きい駒を取る手) がある局面を選びません。駒の取り合いの途中の局面が減ります |
 | `SearchTreeSampleWeight` | `Uniform` | `Uniform`: 一様に選ぶ。`Balanced`: 勝率 p = sigmoid(静的評価値 / S) として p(1 − p) に比例して選ぶ (互角に近い局面ほど選ばれやすい) |
 | `SearchTreeSampleBalanceScale` | `600` | `Balanced` の S。静的評価値と同じ単位 (エンジンの FV_SCALE のままの値) なので、`--score-rescale` の前の S (S-target で測った値) を使います |
+| `SearchTreeSampleRoot` | `All` | `BestMove` にすると、その探索で bestmove にした手の先の局面だけから選びます (悪い手を指したあとの局面を減らす。12-23 に追加) |
 
 ```bat
   --option SearchTreeSampleMode=DepthLeaf --option SearchTreeSampleRate=1 ^
@@ -765,6 +766,34 @@ Sirius の評価関数で自己対局 40 局 (対局 depth 5、解析 depth 8、
 - `SearchTreeSampleQuiet` を付けると、8 手先に落ち着いた局面が 1 つもない探索が多く、局面の数は 3 分の 2 ほどになります。
   落ち着いた局面だけになる代わりに量が減るので、qsearch_psv で落ち着いた局面に直す学習 (tree_qs.psv) をするなら、付けなくてもかまいません。
 - `Balanced` は量を変えずに、互角に近い局面を増やします。集まる局面の分布が互角寄りに偏るので、強さへの効果は学習して比べてください。
+- `SearchTreeSampleRoot=BestMove` は、root の手ごとに別々に選んでおき、bestmove にした手のものだけを書き出します
+  (最善手が最後の反復の途中で変わっても、決まった bestmove の手の先から選びます)。上限 1 なら、ほとんどの探索で 1 局面を書き出せます。
+  探索の結果は変わりません。集まる局面が最善の読み筋のまわりに寄るので、`All` と比べるときは学習して比べてください。
+  - `All` では、候補の 8〜9 割が「root で bestmove でない手を指した先」の局面でした (6 局面の試験で、depth 3 は 7%、depth 6 は 17% だけが bestmove の手の先)。
+    `BestMove` にすると、集まる局面の性質はかなり変わります。
+- **探索の種類ごとに切り替える** (`yo_selfplay_psv.py --tree-sample-<名前>-<種類>`): 本筋の局面の解析 (`main`)・
+  枝分かれ局面の解析 (`branch`)・`--output-better` の子局面の解析 (`better`) のそれぞれで、探索の前に次の値を送り直します
+  (値が変わるときだけ。指定のない種類と、解析以外の探索は `--option` の値)。
+
+  | オプション | USI オプション | 値 |
+  |---|---|---|
+  | `--tree-sample-rate-main / -branch / -better` | `SearchTreeSampleRate` | 0〜1 (DepthLeaf ではその探索から書き出すかどうかの確率。0 ならその種類からは集めない) |
+  | `--tree-sample-per-search-main / -branch / -better` | `SearchTreeSamplePerSearch` | 0 以上の整数 (DepthLeaf で 1 回の探索から書き出す上限。0 なら全部) |
+  | `--tree-sample-root-main / -branch / -better` | `SearchTreeSampleRoot` | `All` か `BestMove` (DepthLeaf だけ) |
+
+  たとえば次のようにすると、本筋は半分の探索から 1 局面ずつ、better は 1 回の探索から 3 局面まで、
+  「指さなかった良い手の先を、双方が最善で進めた局面」(棋譜には出てこない、実戦で現れやすい質の局面) から選びます。
+  枝分かれは `--option` のまま (Rate 1、上限 1、`All`) です。
+
+```bat
+  --option SearchTreeSampleMode=DepthLeaf --option SearchTreeSampleRate=1 ^
+  --option SearchTreeSampleMaxStatic=3000 ^
+  --tree-sample-rate-main 0.5 --tree-sample-per-search-better 3 --tree-sample-root-better BestMove
+```
+- 種類ごとの値は、開始時のログ (「探索の種類ごと: 本筋 Rate=… PerSearch=… Root=… / …」) で確かめられます。
+  tree.psv は種類を区別せずに 1 つのファイルに書くので、種類ごとに分けたいときは別々に実行してください。
+- 試験 (3 局、解析 depth 4) では、本筋 162 回・枝分かれ 16 回・better 121 回の探索が、それぞれ指定どおりの値で探索しました。
+  別の 2 局の試験で `--tree-sample-rate-main 0` にすると、tree.psv は 182 局面から 82 局面 (枝分かれと better の分だけ) になりました。
 - どの設定でも、探索の結果 (指し手・評価値・ノード数) は変わらず、解析にかかる時間もほぼ同じでした。
 - 候補は、探索がその局面の静的評価値を求めたところで見ます。置換表で打ち切った局面は候補にならないので、
   12-12 の版より候補が 1 割ほど少なくなりました。また、同じ局面に何度も来たときに選ばれやすくなっていた偏りを直しました。

@@ -96,12 +96,19 @@ usinewgame は何もしないので、その場合は置換表も探索の履歴
                    SearchTreeSampleQuiet=true    手番側に得をする駒取り (SEE > 0) がある局面は選ばない
                    SearchTreeSampleWeight=Balanced  勝率 p = sigmoid(静的評価値 / SearchTreeSampleBalanceScale)
                                                  として p(1-p) に比例して選ぶ (互角に近い局面ほど選ばれやすい)
+                   SearchTreeSampleRoot=BestMove その探索で bestmove にした root の手の先の局面だけから選ぶ
                  例: --analysis-depth 8 --option SearchTreeSampleMode=DepthLeaf --option SearchTreeSampleRate=1
                  なら、解析の探索 1 回につき 8 手先の局面を 1 つ書き出す
     --tree-sample-searches: どの探索で集めるか。analysis = 解析の探索 (本筋の解析・枝分かれ局面の解析・
       --output-better の子局面の解析。どれも --analysis-* の思考量) だけ、all = 対局・序盤の MultiPV を含むすべて。
       既定の auto は、DepthLeaf なら analysis、Random なら all (以前と同じ)。対局の探索の間は
       SearchTreeSampleRate を 0 にして止める (止めたり戻したりするのは切り替わるときだけ)。
+    --tree-sample-{rate,per-search,root}-{main,branch,better}: 本筋の解析・枝分かれ局面の解析・--output-better の
+      子局面の解析のそれぞれで、SearchTreeSampleRate (0〜1)・SearchTreeSamplePerSearch (0 以上)・
+      SearchTreeSampleRoot (All / BestMove) を変える (PerSearch と Root は DepthLeaf だけ)。探索の前に、値が変わる
+      ときだけ setoption を送る。指定のない種類と、解析以外の探索は --option の値。
+      例: --tree-sample-rate-main 0.5 --tree-sample-per-search-better 3 --tree-sample-root-better BestMove なら、
+      本筋は半分の探索だけから 1 局面ずつ、better は毎回 3 局面まで、指さなかった良い手の先を双方が最善で進めた局面から選ぶ
 
 必要なもの: Python 3.15 (3.10 以降なら動く)。cshogi (``pip install cshogi``) が入っていれば盤面処理に自動で使う
 (合法手・千日手・PackedSfen の処理が約 50 倍速い)。入っていなければ標準ライブラリだけの純 Python 実装で動く。
@@ -331,10 +338,13 @@ class UsiEngine:
         self.book_sent: str | None = dict(options).get("USI_OwnBook")
         self.ready = False  # isready を 1 回でも済ませたか
         # 探索木の局面の収集 (start_sampling_engine が設定する)。sample_rate が None なら集めていない。
-        # sample_all: すべての探索で集める (False なら go の tree_sample=True の探索だけ)
+        # sample_all: すべての探索で集める (False なら go の tree_sample を渡した探索だけ)
         self.sample_rate: str | None = None
-        self.sample_on = True  # 今エンジンに送ってある SearchTreeSampleRate が sample_rate か (False なら 0)
         self.sample_all = True
+        # --tree-sample-{rate,per-search,root}-{main,branch,better}: USI オプション → 探索の種類 → 値
+        # (種類によって値が違うオプションだけ。探索の種類は "main" / "branch" / "better" / "other")
+        self.sample_by: dict[str, dict[str, str]] = {}
+        self.sample_sent: dict[str, str] = {}  # 今エンジンに送ってある値 (SearchTreeSampleRate と sample_by のもの)
         self.deadline: float | None = None  # この時刻を過ぎても応答がなければ見張りが強制終了する
         self.timed_out = False  # 見張りが時間切れで強制終了した
         self.last_time = 0.0  # 最後に readline で返した行を受け取った時刻 (time.monotonic)
@@ -470,27 +480,42 @@ class UsiEngine:
             self.ready = True
         self.send("usinewgame")
 
-    def set_tree_sample(self, on: bool) -> None:
-        """探索木の局面の収集を、次の探索で行うかどうか。変わるときだけ SearchTreeSampleRate を送る。"""
-        on = on or self.sample_all
-        if self.sample_rate is None or on == self.sample_on:
-            return
-        self.set_option(SAMPLE_RATE_OPT, self.sample_rate if on else "0")
-        self.sample_on = on
+    def _send_sample_opt(self, name: str, value: str) -> None:
+        if self.sample_sent.get(name) != value:
+            self.set_option(name, value)
+            self.sample_sent[name] = value
 
-    def go(self, position: str, go_args: str, extra_wait: float = 0.0, tree_sample: bool = False) -> GoResult:
+    def set_tree_sample(self, on: bool, kind: str = "other") -> None:
+        """次の探索で探索木の局面を集めるかどうかと、集めるときの設定。値が変わるときだけ送る。
+
+        kind: 探索の種類 ("main" = 本筋の解析、"branch" = 枝分かれ局面、"better" = --output-better の子局面、
+        "other" = それ以外)。集めるときは SearchTreeSampleRate・SearchTreeSamplePerSearch・SearchTreeSampleRoot を
+        その種類の値 (--tree-sample-*-<種類>。指定がなければ --option の値) にし、集めないときは Rate を 0 にする。"""
+        if self.sample_rate is None:
+            return
+        on = on or self.sample_all
+        rate = self.sample_by.get(SAMPLE_RATE_OPT, {}).get(kind, self.sample_rate)
+        self._send_sample_opt(SAMPLE_RATE_OPT, rate if on else "0")
+        if on:
+            for name in (SAMPLE_PER_SEARCH_OPT, SAMPLE_ROOT_OPT):
+                if name in self.sample_by:
+                    self._send_sample_opt(name, self.sample_by[name][kind])
+
+    def go(self, position: str, go_args: str, extra_wait: float = 0.0, tree_sample: bool | str = False) -> GoResult:
         """go を送り、bestmove と評価値・消費時間を返す。
 
         extra_wait: --go-timeout に上乗せして待つ秒数 (持ち時間制で、その手に使ってよい時間を渡す)。
         tree_sample: 解析の探索 (--tree-sample-searches analysis のとき、探索木の局面を集める探索)。
+            探索の種類 ("main" = 本筋の解析、"branch" = 枝分かれ局面、"better" = --output-better の子局面) を渡す
+            (--tree-sample-*-<種類> の設定を選ぶのに使う)。
         """
         self.go_send(position, go_args, extra_wait, tree_sample)
         return self.go_recv()
 
-    def go_send(self, position: str, go_args: str, extra_wait: float = 0.0, tree_sample: bool = False) -> None:
+    def go_send(self, position: str, go_args: str, extra_wait: float = 0.0, tree_sample: bool | str = False) -> None:
         """go を送るだけ (結果は go_recv で受け取る)。送ってから受け取るまでの間に、呼ぶ側は
         前の局面の後始末などをしてよい (エンジンの探索と Python の処理が重なる)。"""
-        self.set_tree_sample(tree_sample)
+        self.set_tree_sample(bool(tree_sample), tree_sample if isinstance(tree_sample, str) else "other")
         self.send(f"{position}\ngo {go_args}")  # 局面と go を 1 回の書き込みで送る
         wait = None if self.timeout is None else self.timeout + extra_wait
         self._go = (time.monotonic(), position, go_args, wait)
@@ -612,10 +637,53 @@ SAMPLE_FILE_OPT = "SearchTreeSampleFile"
 SAMPLE_RATE_OPT = "SearchTreeSampleRate"
 SAMPLE_MODE_OPT = "SearchTreeSampleMode"  # パッチを当てたやねうら王だけ (Random / DepthLeaf)
 SAMPLE_PER_SEARCH_OPT = "SearchTreeSamplePerSearch"  # 同上
+SAMPLE_ROOT_OPT = "SearchTreeSampleRoot"  # All / BestMove (2026-12-23 の追加パッチから)
 # DepthLeaf の候補の絞り込みと選び方 (同上。(名前, 既定値))
 SAMPLE_LEAF_OPTS = (("SearchTreeSampleMaxStatic", "0"), ("SearchTreeSampleQuiet", "false"),
-                    ("SearchTreeSampleWeight", "Uniform"), ("SearchTreeSampleBalanceScale", "600"))
+                    ("SearchTreeSampleWeight", "Uniform"), ("SearchTreeSampleBalanceScale", "600"),
+                    (SAMPLE_ROOT_OPT, "All"))
+SAMPLE_KINDS = (("main", "本筋"), ("branch", "枝分かれ"), ("better", "better"))  # --tree-sample-*-<種類>
+# --tree-sample-<名前>-<種類> で種類ごとに変えられる USI オプション: (名前, USI オプション, --option がないときの値)
+SAMPLE_KIND_OPTS = (("rate", SAMPLE_RATE_OPT, "0"), ("per_search", SAMPLE_PER_SEARCH_OPT, "1"),
+                    ("root", SAMPLE_ROOT_OPT, "All"))
+
+
+def sample_by_kind(cfg: argparse.Namespace, sp: "EngineSpec") -> dict[str, dict[str, str]]:
+    """--tree-sample-*-<種類>: USI オプション → 探索の種類 → 値。指定のない種類と、解析以外の探索 ("other") は
+    --option の値。種類によって値が変わらないオプションは入れない (setoption を送らない)。"""
+    opts = dict(sp.options)
+    out: dict[str, dict[str, str]] = {}
+    for key, name, default in SAMPLE_KIND_OPTS:
+        base = opts.get(name, default)
+        by = {k: (str(v) if (v := getattr(cfg, f"tree_sample_{key}_{k}")) is not None else base) for k, _ in SAMPLE_KINDS}
+        by["other"] = base
+        if any(v != base for v in by.values()):
+            out[name] = by
+    return out
+
+
 SAMPLE_RECORD = 40
+
+
+def sample_rate_arg(text: str) -> str:
+    """--tree-sample-rate-*: 0 以上 1 以下の数 (エンジンに送るのでそのままの文字列で返す)。"""
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"0 から 1 の数を指定してください: {text!r}") from None
+    if not 0.0 <= v <= 1.0:
+        raise argparse.ArgumentTypeError(f"0 から 1 の数を指定してください: {text!r}")
+    return text
+
+
+def nonneg_int_arg(text: str) -> int:
+    try:
+        v = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"0 以上の整数を指定してください: {text!r}") from None
+    if v < 0:
+        raise argparse.ArgumentTypeError(f"0 以上の整数を指定してください: {text!r}")
+    return v
 
 
 def sample_file_of(sp: "EngineSpec") -> Path | None:
@@ -684,8 +752,18 @@ def start_sampling_engine(sp: "EngineSpec", wid: int, tag: str, cfg: argparse.Na
                               "ビルドしたやねうら王を使ってください")
     if sample_path is not None:
         e.sample_rate = opts.get(SAMPLE_RATE_OPT, "0")
-        e.sample_on = True  # 起動時の setoption で sample_rate を送ってある
         e.sample_all = sample_all_searches(cfg, sp)
+        e.sample_by = sample_by_kind(cfg, sp)
+        # 起動時の setoption で --option の値を送ってある (--option がなければエンジンの既定値)
+        e.sample_sent = {n: opts.get(n, d) for _, n, d in SAMPLE_KIND_OPTS}
+        for opt in e.sample_by:
+            if opt not in e.usi_options:
+                e.quit(force=True)
+                raise EngineError(f"[{name}] {sp.path} には USI オプション {opt} がありません "
+                                  "(--tree-sample-*-main / -branch / -better に必要)。"
+                                  + ("2026-12-23 以降の" if opt == SAMPLE_ROOT_OPT else "")
+                                  + "追加パッチ (YaneuraOu-masterX-SearchTreeSample) を当てて ENABLE_SEARCH_TREE_SAMPLING 付きで"
+                                    "ビルドしたやねうら王を使ってください")
     return e
 
 
@@ -1901,7 +1979,7 @@ def analyze_game(engines: Engines, game: Game, go_args: str, use_book: bool, pas
         records = reversed(game.records) if backward else game.records
         for rec in records:
             side = side_of(rec)
-            res = engines[side].go(game.position_cmd(rec.move_index), go_args, tree_sample=True)
+            res = engines[side].go(game.position_cmd(rec.move_index), go_args, tree_sample="main")
             rec.analyses.append(res.score)
             rec.analysis_by.append(side)
             rec.analysis_moves.append(res.bestmove)
@@ -2024,7 +2102,7 @@ def branch_game(engines: Engines, game: Game, cfg: argparse.Namespace, rng: rand
             cside = side_of(crec.turn)
             best = ""
             for _ in range(cfg.branch_analysis_passes):
-                res = engines[cside].go(cpos, cfg.analysis_go_args, tree_sample=True)
+                res = engines[cside].go(cpos, cfg.analysis_go_args, tree_sample="branch")
                 crec.analyses.append(res.score)
                 crec.analysis_by.append(cside)
                 best = res.bestmove
@@ -2105,7 +2183,7 @@ def better_game(engines: Engines, game: Game, cfg: argparse.Namespace) -> tuple[
         cside = side_of(crec.turn)
         best = ""
         for _ in range(cfg.better_analysis_passes):
-            res = engines[cside].go(cpos, cfg.analysis_go_args, tree_sample=True)
+            res = engines[cside].go(cpos, cfg.analysis_go_args, tree_sample="better")
             crec.analyses.append(res.score)
             crec.analysis_by.append(cside)
             best = res.bestmove
@@ -3162,6 +3240,11 @@ def check_sampling(cfg: argparse.Namespace) -> list[Path]:
     """探索木の局面の収集の指定を確かめ、書き出すファイルの元の名前 (tree.psv など) を返す。"""
     bases = []
     sides = ((BLACK, "先手用"), (WHITE, "後手用")) if cfg.separate_engines else ((BLACK, ""),)
+    if all(sample_file_of(cfg.engine_specs[side]) is None for side, _ in sides):
+        given = [f"--tree-sample-{key.replace('_', '-')}-{k}" for key, _, _ in SAMPLE_KIND_OPTS for k, _ in SAMPLE_KINDS
+                 if getattr(cfg, f"tree_sample_{key}_{k}") is not None]
+        if given:
+            log.warning("--option %s=... がないので探索木の局面は集めません (%s は使われません)", SAMPLE_FILE_OPT, " ".join(given))
     for side, ja in sides:
         sp = cfg.engine_specs[side]
         base = sample_file_of(sp)
@@ -3174,9 +3257,15 @@ def check_sampling(cfg: argparse.Namespace) -> list[Path]:
             raise SystemExit(f"{SAMPLE_FILE_OPT} に --output / --output-branch / --output-better と同じファイルは指定できません")
         rate = dict(sp.options).get(SAMPLE_RATE_OPT, "0")
         try:
-            ok = 0.0 < float(rate) <= 1.0
+            valid = 0.0 <= float(rate) <= 1.0
+            ok = valid and float(rate) > 0.0
         except ValueError:
-            ok = False
+            valid = ok = False
+        # --tree-sample-rate-<種類> のどれかが 0 より大きければ、--option の値が 0 でも集まる
+        by_rate = sample_by_kind(cfg, sp).get(SAMPLE_RATE_OPT)
+        if by_rate is not None and valid:
+            ok = any(float(v) > 0.0 for k, v in by_rate.items() if k != "other" or sample_all_searches(cfg, sp))
+            rate = " / ".join(f"{kja} {by_rate[k]}" for k, kja in SAMPLE_KINDS)
         if not ok:
             log.warning("%sエンジンの %s が %r なので、探索木の局面は集まりません (0 より大きく 1 以下を指定してください)",
                         ja, SAMPLE_RATE_OPT, rate)
@@ -3218,9 +3307,21 @@ def report_sampling(cfg: argparse.Namespace) -> None:
             if opts.get("SearchTreeSampleWeight", "Uniform") not in ("Uniform", "Balanced"):
                 raise SystemExit(f"SearchTreeSampleWeight は Uniform か Balanced を指定してください: "
                                  f"{opts.get('SearchTreeSampleWeight')!r}")
+            if opts.get(SAMPLE_ROOT_OPT, "All") not in ("All", "BestMove"):
+                raise SystemExit(f"{SAMPLE_ROOT_OPT} は All か BestMove を指定してください: {opts.get(SAMPLE_ROOT_OPT)!r}")
         elif any(name in opts for name, _ in SAMPLE_LEAF_OPTS):
             log.warning("%sエンジンの %s は Random なので、%s は使われません", ja, SAMPLE_MODE_OPT,
                         " / ".join(name for name, _ in SAMPLE_LEAF_OPTS if name in opts))
+        by = sample_by_kind(cfg, sp)
+        if mode != "DepthLeaf":
+            unused = [n for n in (SAMPLE_PER_SEARCH_OPT, SAMPLE_ROOT_OPT) if n in by]
+            if unused:
+                log.warning("%sエンジンの %s は Random なので、--tree-sample-per-search-* / --tree-sample-root-* (%s) は"
+                            "使われません", ja, SAMPLE_MODE_OPT, " / ".join(unused))
+        if by:
+            short = {SAMPLE_RATE_OPT: "Rate", SAMPLE_PER_SEARCH_OPT: "PerSearch", SAMPLE_ROOT_OPT: "Root"}
+            leaf_desc += "  探索の種類ごと: " + " / ".join(
+                f"{kja} " + " ".join(f"{short[n]}={by[n][k]}" for n in by) for k, kja in SAMPLE_KINDS)
         log.info("%s探索木の局面: %s=%s, %s=%s%s, 集める探索: %s", f"{ja}エンジンの" if ja else "", SAMPLE_MODE_OPT, mode,
                  SAMPLE_RATE_OPT, rate, leaf_desc, "すべて" if all_searches else "解析だけ")
 
@@ -3684,6 +3785,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="探索木の局面 (--option SearchTreeSampleFile=...) を集める探索。analysis: 解析の探索 "
                         "(本筋・枝分かれ局面・--output-better の子局面) だけ。all: 対局と序盤の MultiPV も含むすべて。"
                         "auto (既定): SearchTreeSampleMode=DepthLeaf なら analysis、Random なら all")
+    for kind, ja in (("main", "本筋の局面の解析"), ("branch", "枝分かれ局面 (--output-branch) の解析"),
+                     ("better", "--output-better の子局面の解析")):
+        p.add_argument(f"--tree-sample-rate-{kind}", type=sample_rate_arg, default=None, metavar="R",
+                       help=f"{ja}の SearchTreeSampleRate (0〜1。DepthLeaf ではその探索で書き出すかどうかの確率)。"
+                            "省略時は --option SearchTreeSampleRate の値")
+        p.add_argument(f"--tree-sample-per-search-{kind}", type=nonneg_int_arg, default=None, metavar="N",
+                       help=f"{ja}の SearchTreeSamplePerSearch (DepthLeaf で 1 回の探索から書き出す局面の上限。0 なら全部)。"
+                            "省略時は --option SearchTreeSamplePerSearch の値 (なければ 1)")
+        p.add_argument(f"--tree-sample-root-{kind}", choices=("All", "BestMove"), default=None,
+                       help=f"{ja}で集める探索木の局面の SearchTreeSampleRoot (DepthLeaf だけ)。All: root のどの手の先からも。"
+                            "BestMove: bestmove にした手の先からだけ。省略時は --option SearchTreeSampleRoot の値 (なければ All)")
     p.add_argument("--go-timeout", type=float, default=None,
                    help="1 回の go で bestmove を待つ秒数 (省略時は無制限)。超えた対局は PSV にも棋譜にも書かず、"
                         "局数にも数えずにやり直す (エンジンは再起動する)。--play-clock / --play-fischer の対局中は、"
