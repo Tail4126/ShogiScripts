@@ -65,6 +65,21 @@ Windows のコマンドプロンプトだけで回せるようにしています
 | `kifu_convert.py` | 棋譜・教師データの形式を相互に変換する (kif / kifu / ki2 / ki2u / csa / sfen / psv / hcpe / hcpe3 / pack / kifujsonl)。手持ちの棋譜を PSV に (評価値はあとで `psv_rescore.py --keep-result` で入れる)、生成時の棋譜 (JSONL) を ShogiGUI で見る KIF に、シャッフル前の PSV を BulletOu の progress-train 用の `.pack` に、など。書けない情報・補った情報を最後に表示する | 必要 |
 | `selfplay_match.py` | USI エンジンどうしを対局させ、勝率・Elo・SPRT を出す。棋譜は floodgate と同じ形の CSA で保存 | 必要 |
 
+やねうら王の指し手の並べ替えと LMR を調べるスクリプトや、評価値の選び方 (`--score-select`) を比べる `score_select_compare.py` は、
+隣の [OrderTools](../OrderTools/MOVE_ORDER_README.md) フォルダにあります。
+
+スクリプトが共通で使う部品は `psvlib` フォルダにあります (これだけを実行しても何もしません)。
+**スクリプトを別の場所に移すときは、`psvlib` フォルダも一緒に、同じ場所に置いてください。**
+
+| `psvlib` の中 | 中身 | 使うスクリプト |
+|---|---|---|
+| `psv_common.py` | PSV の読み書き、対局の切れ目、重複の確認、進み具合の保存など | ほぼすべてのスクリプト |
+| `usi_engine.py` | USI エンジンとのやり取り、評価値の読み取りと換算 | `yo_selfplay_psv.py`・`psv_rescore.py`・`selfplay_match.py`、`OrderTools` のスクリプト |
+| `kifu_formats.py` | 棋譜・教師データの形式ごとの読み書き | `kifu_convert.py`・`selfplay_match.py` |
+| `shogi_board.py` | 将棋の盤面 (cshogi を使うものと、使わないもの) | `yo_selfplay_psv.py` |
+
+変更の履歴は [CHANGELOG.md](CHANGELOG.md) にあります。
+
 どのスクリプトも `--help` を付けて実行すると、すべてのオプションと説明が表示されます。
 
 ```bat
@@ -189,9 +204,9 @@ Sandy Bridge (Core i 第 2 世代) などでは、cshogi をソースからビ�
    ```
 
 3. [cshogi のソース](https://github.com/TadaoYamaoka/cshogi) をダウンロードして展開し、
-   cshogi パッチ (`setup.py` と `src\common.hpp`) を上書きします。
-   (パッチは、`setup.py` で `-march=native` を既定にして AVX2 を使わないようにし
-   (AVX2 は環境変数 `CSHOGI_AVX2=1` のときだけ)、`common.hpp` を AVX2 なしでもビルドできるように直したものです)
+   cshogi パッチ (`cshogi-masterX` フォルダの中身) を上書きします。
+   (パッチは、使っている CPU に合わせてビルドし、AVX2 があるときだけ AVX2 を使うようにしたものです。
+   詳しくは、パッチの `NATIVE_README.md` にあります)
 4. コマンドプロンプトで venv を `activate` してから、展開したフォルダでビルドしてインストールします。
 
    ```bat
@@ -202,11 +217,15 @@ Sandy Bridge (Core i 第 2 世代) などでは、cshogi をソースからビ�
    echo compiler=mingw32>> setup.cfg
    pip wheel . -w dist --no-deps
    dir dist
-   pip install dist\cshogi-XXXX.whl
+   pip install --force-reinstall --no-deps dist\cshogi-XXXX.whl
+   python check_build.py
    ```
 
-   最後の行の `cshogi-XXXX.whl` は、`dir dist` で表示されたファイル名に置き換えてください
+   `cshogi-XXXX.whl` は、`dir dist` で表示されたファイル名に置き換えてください
    (例: `cshogi-1.3.4+native-cp315-cp315-win_amd64.whl`)。
+   `check_build.py` で「問題ありません」と出れば、正しくビルドできています。
+
+> `pip install -U cshogi` はしないでください。本家の新しい版があると、AVX2 が必要な版に置き換わります。
 
 ### 5. 動くか確かめる
 
@@ -397,9 +416,13 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py ^
 - 学習に使うときは、`branch.psv` と同じように扱います (ステップ 2 の検査、ステップ 6 の `psv_exclude.py` と `psv_shuffle.py` の `--eval-only`、
   ステップ 8 の `qsearch_psv` に `better.psv` を足します)。検証用のデータには付けません。
 
-- 何日もかかるので、途中で止めてもかまいません。`Ctrl+C` を 1 回押すと、対局中の局が終わってから止まります。
+- 何日もかかるので、途中で止めてもかまいません。`Ctrl+C` を 1 回押すと、対局中の局が終わってから止まります
+  (もう 1 回押すと、対局中の局を捨ててすぐに止まります)。
   出力は追記なので、**同じコマンドをもう一度実行すれば続きから増やせます** (`--games` はその回に指す局数です。
   `--kifu-out` を付けていれば局番号が続きから振られ、ランダムな序盤も前回とは変わります)。
+- 1 局ごとに `teacher.psv.selfplay-progress.json` に出力ファイルの大きさを保存します。強制終了や停電で書きかけの 1 局が残っても、
+  次に起動したときに、PSV・棋譜・`.pack` などをすべて最後に書き終えた対局までそろえて戻します。生成が終わったら消してかまいません。
+- `--output` や `--kifu-out` などに違う形式のファイルを指定したときや、エンジンにない `--option` の名前を指定したときは、始める前に止まります。
 - 目標の局数まであと何局かは、ステップ 2 の `psv_check.py --target-games 目標局数` で分かります。
 
 #### 検証用のデータは別に作る
@@ -436,6 +459,10 @@ python C:\ShogiScripts\PsvTools\psv_check.py better.psv --positions-only
   (付けないと「問題があります」と出ますが、壊れているわけではありません。`--fix` もかけないでください)。
 - 本当に問題があったときは `--fix` を付けると、問題のある対局を取り除いたファイルを**別名で**作ります
   (例: `teacher.fixed.psv`)。元のファイルは書き換えません。
+  `PSV と JSONL が対応しません` と出たときは、`--kifu` に別の生成の JSONL を渡していないか確かめてください (このときは `--fix` でも何も書き出しません)。
+- `続けて書かれていて gamePly だけでは 1 局に見える所が…` と出るのは問題ではありません。
+  次の対局が大きい手数から始まる (`--startpos-file` を使ったときなど) と、手数だけでは切れ目が分からないので、JSONL を見て分けています。
+  **`--startpos-file` を使った PSV は、`--kifu` を付けて調べてください。**
 - 既定では 20 万局面を抜き出して cshogi で検査します。全局面を調べるなら `--sample 0` (時間がかかります)。
 - `40 バイトすべて 0 のレコード` と出たら、書き出しの途中で止まった (PC が落ちたなど) ファイルの可能性があります。
   BulletOu (5fc250e 以降) は学習のときにこのレコードを無視して `WARN: ignored N all-zero teacher records` と表示しますが、
@@ -706,7 +733,7 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine sampling\YaneuraOu.e
 - 書き出されるレコードの評価値は**探索なしの静的評価**で、指し手は空 (0)、勝敗は 0 (不明) です。
   同じ局面がたくさん重複し、駒の取り合いの途中の局面も多いので、そのままでは教師データに向きません。
 
-**局面の選び方 `SearchTreeSampleMode=DepthLeaf` (やねうら王の追加パッチ `YaneuraOu-masterX-extra` が必要)**
+**局面の選び方 `SearchTreeSampleMode=DepthLeaf` (やねうら王の追加パッチ `YaneuraOu-masterX-SearchTreeSample` が必要)**
 
 既定の `Random` (本家と同じ) は、評価関数を呼んだ局面をそれぞれ確率 Rate で書き出すので、静止探索 (駒の取り合い) の局面が多く、
 局面の難しさで量がばらつきます。`DepthLeaf` にすると、`go depth N` の探索の最後の反復で **root から N 手目に来た局面**だけを候補にし、
@@ -724,7 +751,7 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine sampling\YaneuraOu.e
 - `yo_selfplay_psv.py` の `--tree-sample-searches` で、集める探索を選べます。
   `analysis` は解析の探索 (本筋の解析・枝分かれ局面の解析・`--output-better` の子局面の解析。どれも `--analysis-*` の思考量) だけ、
   `all` は対局と序盤の MultiPV、枝分かれの候補を探す MultiPV も含むすべてです。
-  既定の `auto` は、`DepthLeaf` なら `analysis`、`Random` なら `all` (以前と同じ) です。
+  既定の `auto` は、`DepthLeaf` なら `analysis`、`Random` なら `all` です。
   対局の探索の間は、エンジンの `SearchTreeSampleRate` を 0 にして止めます (切り替わるときだけ `setoption` を送ります)。
 - 量の目安: 解析の探索 1 回につき 0.9〜1 局面です (置換表が効いて N 手目まで来ない探索もあるため)。
   解析の探索の回数は、ログの「書出N局面」「枝N局面」「別解N局面」の合計です。Sirius で 4 局試したときは、
@@ -744,6 +771,7 @@ python C:\ShogiScripts\PsvTools\yo_selfplay_psv.py --engine sampling\YaneuraOu.e
 | `SearchTreeSampleWeight` | `Uniform` | `Uniform`: 一様に選ぶ。`Balanced`: 勝率 p = sigmoid(静的評価値 / S) として p(1 − p) に比例して選ぶ (互角に近い局面ほど選ばれやすい) |
 | `SearchTreeSampleBalanceScale` | `600` | `Balanced` の S。静的評価値と同じ単位 (エンジンの FV_SCALE のままの値) なので、`--score-rescale` の前の S (S-target で測った値) を使います |
 | `SearchTreeSampleRoot` | `All` | `BestMove` にすると、その探索で bestmove にした手の先の局面だけから選びます (悪い手を指したあとの局面を減らす。12-23 に追加) |
+| `SearchTreeSampleSeed` | `0` | 選ぶ乱数の種。`0` なら探索ごとに時刻から作るので、実行するたびに違う局面を選びます。`1` 以上にすると、同じ局面を同じ深さで探索して同じ候補になったときに、同じ局面を選びます (12-24 に追加) |
 
 ```bat
   --option SearchTreeSampleMode=DepthLeaf --option SearchTreeSampleRate=1 ^
@@ -847,8 +875,9 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py D:\work\tree.w*.psv --output tree
   - 重複を除くとき (既定) は、どのレコードを残すかの表 (1 レコード 1 bit。80 億レコードで 1 GB) を `<出力>.dedup.bits` に保存して、
     再開のときに使います。どちらも最後まで終わったら消えます。
   - 使うメモリはレコード数によらず数百 MB です (重複を除くときは、ほかに表の分)。選んだ局面の一覧はメモリに持たず、まとまりごとに求め直します。
-  - 前の版で始めた探索も、同じコマンドで続きから再開できます。ただし、今の版の `--sample-rate` / `--max-positions` は、
-    同じ `--seed` でも前の版とは違う局面を選びます (前の版で始めた探索の続きは、前の版の選び方で続けます)。
+  - エンジン・思考量・`--option`・評価値の換算などが前回と違うと、**違う設定の評価値が 1 つのファイルに混ざらないように止まります。**
+    どこが違うかが表示されるので、前回と同じ設定にするか、混ぜてよければ `--allow-changed-settings` を付けてください。
+  - 2 回目の `Ctrl+C` は、探索中の局面を捨ててすぐに止まります。その場合も続きから再開できます。
 - 64 局面ごとにエンジンの置換表を消してから探索するので、`--workers` の数や途中で止めたかどうかによらず、同じ入力と設定なら同じ結果になります
   (`--no-isready-each-chunk` で消さないようにすると少し速くなりますが、結果が少し揺れます)。
 
@@ -871,6 +900,13 @@ python C:\ShogiScripts\PsvTools\psv_rescore.py D:\work\tree.w*.psv --output tree
 - 止めて再開すると、`tree2.psv` を前回書き終えた位置まで切り詰めてから続けるので、同じ局面の分が二重に入りません。
   `--force` で最初からやり直すと、前回この出力の探索で `tree2.psv` に書いた分を消してからやり直します
   (それより前から `tree2.psv` にあった局面は残ります)。
+- 途中で止めたままの探索が使っている `tree2.psv` を、別の探索 (別の `--output`) に指定すると止まります。前の探索を再開したときに、
+  別の探索が書いた分が消えないようにするためです。前の探索が終われば、同じ `tree2.psv` の後ろに追記できます。
+  使っている探索の記録は `tree2.psv.writer.json` にあり、終わると消えます。
+- **追加パッチ `YaneuraOu-masterX-SearchTreeSample` の `tree_leaf_sampler.h` がある版 (2026-12-24 に整理したもの) を当ててビルドしたやねうら王が必要です。** 集めた局面を `bestmove` の前に
+  書き出すようになったので、`psv_rescore.py` は書き終わりを待つための探索をしません。古い版を指定すると、取りこぼさないようにエラーで止まります。
+  (`yo_selfplay_psv.py` で集めるだけなら、前の版のエンジンも使えます)
+- `--option SearchTreeSampleSeed=1` のように種を決めると、`tree2.psv` の中身も `--workers` の数や再開によらず同じになります。
 - `SearchTreeSampleMode=DepthLeaf` は `--depth` の探索でしか書き出しません。`tree2.psv` は入力 (`tree.w*.psv`) や `--output` と
   別の名前にしてください。
 
@@ -916,13 +952,21 @@ bulletou progress-train --teacher teacher_nomax.pack --output progress.bin --epo
 python C:\ShogiScripts\PsvTools\selfplay_match.py ^
   --engine1 new\YaneuraOu.exe --engine2 old\YaneuraOu.exe ^
   --option Threads=1 --option USI_Hash=256 ^
-  --games 400 --concurrency 4 --nodes 100000 ^
-  --sprt 0,10 --kifu-dir match_kifu --json match.json
+  --openings openings.sfen --games 400 --concurrency 4 --nodes 100000 ^
+  --sprt 0,10 --kifu-dir match_kifu
 ```
 
 - 成績は **engine1 から見た値**です (勝率・Elo と 95% 信頼区間・LOS)。
-- 開始局面ファイル (`--openings`) の各局面を、先後を入れ替えて 2 局ずつ指します。
+- 開始局面ファイル (`--openings`) の各局面を、先後を入れ替えて 2 局ずつ指します。1 行に 1 局面 (`startpos moves 7g7f …` か `sfen … moves …`) で、
+  **`--games` の半分より多い局面を用意してください** (互角局面集など)。`--nodes` で `Threads=1` なら、同じ開始局面からはいつも同じ対局になります。
+  同じ棋譜になった対局は 2 局目から集計に入れず、20 局続いたら止めます。
 - `--sprt 0,10` を付けると、「強くなった/なっていない」がはっきりした時点で打ち切ります。
+- **途中で止めても (Ctrl+C・強制終了・停電)、同じコマンドをもう一度実行すれば続きから指します。** 結果は `match_kifu\match.json` に
+  数秒ごとに保存します (`--json` で別の名前にもできます)。`--games` を増やせば、終わった対局の続きも指せます。
+  - エンジン・評価関数・思考量・開始局面などが前回と違うと、違う条件の対局が混ざらないように止まり、どこが違うかを表示します。
+  - 別の比較をするときは、`--kifu-dir` を別のフォルダにしてください。前の棋譜があるフォルダには上書きしません。
+    前の結果と棋譜を消してやり直すなら `--restart` を付けます。
+- `--max-plies` (既定 320) は開始局面の手数を含み、エンジンにも `MaxMovesToDraw` で伝えます (`--option` で指定していれば、そちらを使います)。
 - `--kifu-dir` の棋譜は floodgate と同じ形の CSA です (指した側の評価値と読み筋は `'** 評価値 読み筋`、評価値は先手から見た値、
   詰みは `%TORYO`)。`kifu_convert.py` で ShogiGUI の KIF にできます。
 
@@ -934,7 +978,6 @@ python C:\ShogiScripts\PsvTools\selfplay_match.py ^
 **棋譜・教師データの形式を変換する** (`kifu_convert.py`)
 
 kif / kifu / ki2 / ki2u / csa / sfen / psv / hcpe / hcpe3 / pack / kifujsonl のどれからどれへも変換します。
-以前の `kifu_to_psv.py`・`kifujsonl_to_kif.py`・`psv_to_pack.py` の役目もこれ 1 本にまとめました。
 **用途ごとのコマンドの例は `kifu_convert.py --help` の最後**にも載っています。
 
 ```bat
@@ -950,6 +993,7 @@ python C:\ShogiScripts\PsvTools\kifu_convert.py games.hcpe3 --to psv -o games.ps
 
 - 入力の形式は拡張子で決めます (`.kif .kifu .ki2 .ki2u .csa .sfen .usi .txt .psv .bin .hcpe .hcpe3 .pack .jsonl`。`--from` で指定も可)。
   フォルダを指定すると、中の対応するファイルをすべて (サブフォルダも、名前の順に) 読みます。一覧のファイルを `--input-list` で渡すこともできます。
+- 壊れた対局やファイルが混ざっていても、そこだけを飛ばして続け、最後に数と例を表示します。
 - kif / kifu / ki2 / ki2u / csa は 1 局 1 ファイルで `-o` のフォルダに書きます (入力が棋譜ファイルなら同じ名前、それ以外は `game000001` から)。
   sfen / psv / hcpe / hcpe3 / pack / kifujsonl は全局を 1 ファイルに書きます (`-o` のフォルダの `games.<拡張子>`。`--stem` で名前を変えられます)。
   書き終わるまでは `.tmp` の名前で書くので、途中で止めても中途半端なファイルは残りません。
@@ -1093,9 +1137,12 @@ python C:\ShogiScripts\PsvTools\kifu_convert.py teacher.jsonl --to kif ki2 csa -
 ```
 
 - `--game 12` のように局番号を指定すると、その局だけを変換します (何回でも)。
+- この JSONL (とそれを変換した棋譜) を `--to psv` で PSV に戻すと、`yo_selfplay_psv.py` が PSV に書いた局面だけになります
+  (ランダムな序盤や `--skip-in-check` などで除いた局面は書きません。すべて書くなら `--all-positions`)。
 - 各手に、対局時の評価値・解析値・PSV に採用した値がコメント (「**対局」「**解析 k」「*採用 … PSV値」) として入ります。
   CSA では対局時の評価値を floodgate と同じ `'** 評価値` (先手から見た値) にします。どれも読み直すと元の値に戻ります。
 - KIF / KI2 / CSA は既定で cp932 (Shift_JIS) です (UTF-8 にするなら `--encoding utf-8` か `--to kifu` / `ki2u`)。
+  cp932 にない文字 (絵文字など) は `?` になり、その対局の数を最後に表示します。
 - 同じ局番号の対局が 2 つある JSONL (古い版で生成を再開した分) は、`game000012.kif` と `game000012_2.kif` に書き分けます。
 - `.pack` や hcpe3 の中身も、同じように `--to kif` で棋譜にして確かめられます。
 
@@ -1128,15 +1175,20 @@ python C:\ShogiScripts\PsvTools\psv_fit_scale.py unknown.psv --sample 1000000000
 **Q. `cshogi がありません` と表示される**
 venv を `activate` し忘れていないか確認してください。入れていなければ [セットアップの 4](#4a-cshogi-を入れる-avx2-のある-cpu) を行ってください。
 
+**Q. `No module named 'psvlib'` と表示される**
+スクリプトと同じフォルダに `psvlib` フォルダがありません。スクリプトだけを別の場所に移したときは、`psvlib` も一緒に置いてください。
+
 **Q. cshogi を import すると Python が何も言わずに終了する / `Illegal instruction` になる**
 CPU が AVX2 に対応していない可能性があります。[4b](#4b-cshogi-を自分の-cpu-向けにビルドする-avx2-のない-cpu) の方法でビルドし直してください。
+自分でビルドした cshogi なら、ビルドに使ったフォルダで `python check_build.py` を実行すると原因を調べられます。
 
 **Q. `psv_check.py branch.psv` で「問題があります」と出る**
 正常です。枝分かれの PSV は対局のつながりがないので、対局の検査には当てはまりません。`--positions-only` を付けて調べてください。
 `better.psv` と `psv_rescore.py` の出力も同じです。どれも `--fix` は使わないでください。
 
 **Q. `psv_dup_stats.py` や `psv_shuffle.py` で「ハッシュの衝突があったので…」と出る**
-正常です。同じ局面をまとめるときに、念のため確実な方法でやり直しているだけで、結果は変わりません。
+結果は変わりません。同じ局面をまとめるときに、念のため確実な方法でやり直しているだけです。
+(2026-12-24 より前の版ではよく出て、そのたびに遅くなっていました。今の版ではまず出ません)
 
 **Q. `*.psv` のようなワイルドカードは使える?**
 コマンドプロンプトは `*` を展開しませんが、`psv_shuffle.py`・`psv_dup_stats.py`・`psv_fit_scale.py`・`psv_exclude.py` (`--exclude`) はスクリプト側で展開します。
@@ -1145,8 +1197,23 @@ CPU が AVX2 に対応していない可能性があります。[4b](#4b-cshogi-
 **Q. 生成中のファイルに検査やスケール推定をかけても大丈夫?**
 大丈夫です。末尾の書きかけのレコードは無視されます (警告が出ますが正常です)。
 
+**Q. スクリプトを書き換えたので、壊していないか確かめたい**
+自動テストがあります。`PsvTools` のフォルダで `python -m unittest discover -s tests` を実行して、最後に `OK` と出れば大丈夫です (1〜3 分かかります)。
+途中で「エンジンが異常終了しました」などと表示されるのは、わざと異常を起こしているテストです。
+
+**Q. 「USI オプション … がありません」と出て始まらない**
+`--option` の名前が間違っているか、そのエンジンにないオプションです (大文字と小文字の違いは問題ありません)。やねうら王は知らない名前を
+無視して動き続けるので、`EvalDir` などの間違いに気づかないまま何日も生成しないように、始める前に止めています。
+
+**Q. `selfplay_match.py` が「前の版の結果」「別の対局の棋譜があります」と出て止まる**
+前の比較の結果や棋譜に上書きしないためです。`--kifu-dir` (と `--json`) を新しい名前にしてください。
+
 **Q. 出力ファイルがすでにあると止まる**
 上書きを防ぐためです。上書きしてよいときは `--force` を付けてください (`yo_selfplay_psv.py` の `--output` は常に追記です)。
+
+**Q. 「ディスクの空きが足りません」と出る**
+`psv_shuffle.py`・`psv_dup_stats.py`・`psv_rescore.py` は、途中で止まらないように、始める前に一時ファイル (と出力) の分の空きを確かめます。
+`--tmpdir` (`psv_rescore.py` は `--tmp-dir`) や `-o` で、空きの多いドライブを指定してください。圧縮したドライブなど、足りると分かっているときは `--no-disk-check` を付けます。
 
 **Q. どの順番でスクリプトを使えばいい?**
 「対局の順に並んでいる」ことが必要なスクリプト (`psv_check.py`・`psv_split.py`・`psv_drop_maxmoves.py`・`kifu_convert.py` (psv の入力)) は、
@@ -1162,13 +1229,14 @@ CPU が AVX2 に対応していない可能性があります。[4b](#4b-cshogi-
 
 | スクリプト | メモリ | 一時ファイル・注意 |
 |---|---|---|
-| `psv_check.py` | 数百 MB。`--kifu` / `--fix` のときは 1 局 25 バイトほど増える | `--sample 0` (全局面の検査) はとても時間がかかる |
+| `psv_check.py` | 数百 MB。`--kifu` / `--fix` のときは 1 局 40 バイトほど増える | `--sample 0` (全局面の検査) はとても時間がかかる |
 | `psv_drop_maxmoves.py` | 1 局 40 バイトほど (6,500 万局で約 2.6 GB) | シャッフル後のファイルには使えない (止まる) |
 | `psv_dup_stats.py` | `--memory-mib` の目安まで | 入力と同じくらい。`--top 0` の一覧は `--max-rows` (既定 1,000 万) まで |
 | `psv_exclude.py` | テストが `--memory-mib` に収まらなければ、組に分けて比べる | 学習用の PSV を組の数だけ読み直す |
 | `psv_fit_scale.py` | `--memory-mib` まで (約 2,800 万局面を抜き出す) | `--sample` が多すぎれば、収まる数に減らす |
+| `kifu_convert.py` | 入力の大きさによらず数十 MB (`--jobs N` では、その N 倍の数倍) | なし。大きな hcpe / hcpe3 / pack は `--jobs` でも並べて読めない |
 | `psv_rescore.py` | 数百 MB (重複を除くときは 1 レコード 1 bit を足す) | 重複の確認で 1 レコード 16 バイト (`--no-dedup` なら なし) |
-| `psv_shuffle.py` | `--memory-mib` の目安まで | 入力と同じくらい + 出力 |
+| `psv_shuffle.py` | `--memory-mib` の目安まで | 入力と同じくらい + 出力 (一時ファイルは使い終わったものから消すので、出力と同じドライブなら合わせて入力より少し多いくらい) |
 
 - 同じ局面がとても多いとき (序盤の局面が対局の数だけ出るなど)、`psv_shuffle.py --dedup` と `psv_dup_stats.py` は
   その局面を 1 度にメモリで処理します (1 回の出現あたり約 80 バイト。6,500 万回出る局面で約 5 GB)。

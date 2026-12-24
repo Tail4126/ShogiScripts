@@ -21,208 +21,33 @@
 大きな入力 (数十億局面): 一時ファイルは同時に 900 個まで。それより多く要るときや、同じ局面がとても多くて
 予定の 1.5 倍を超えたバケットは、別のハッシュでさらに小分けにしてから数える (psv_shuffle.py と同じ)。
 --top 0 のときは、一覧に残す局面を --max-rows (既定 1,000 万) までにする (超えたら回数の多い順に残す)。
-(小分けにしたときは --estimate-prior の「記録を半分に分ける乱数」の引き方が変わるので、推定値が誤差の範囲で変わる)
+(バケットの分け方が変わると --estimate-prior の「記録を半分に分ける乱数」の引き方も変わるので、推定値が誤差の範囲で変わる)
+一時ファイルには入力合計と同じだけのディスクが要る。足りないときは、始める前に止まる。
 
-速さ: 同一局面のまとめは psv_shuffle.py と同じく 64 bit のハッシュで 1 回並べ替える方法にした
-(以前は np.unique で 32 バイトのキーを並べ替えていた。1,000 万局面で全体が約 2 倍速く、メモリは約半分。結果は同じ)。
-
-必要なもの: Python 3.15 (3.10 以降なら動く), ``pip install numpy cshogi`` (cshogi は sfen への変換に使う)
+必要なもの: Python 3.15 (3.10 以降なら動く), ``pip install numpy cshogi`` (cshogi は sfen への変換に使う)、
+同じフォルダの psvlib
 """
 
 from __future__ import annotations
 
 import argparse
-import glob
+import contextlib
 import heapq
 import logging
 import math
 import sys
-import tempfile
-import time
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
 
+from psvlib.psv_common import (RECORD, RESULT_OFS, SFEN_BYTES, VALUE_MATE_IN_MAX_PLY, BucketPlan, check_disk_space,
+                               check_memory_mib, check_outputs, collect_inputs, group_records, hash_assign,
+                               iter_buckets, plan_buckets, plies_of, read_into, record_count, replacing, scores_of)
+
 log = logging.getLogger("psv_dup_stats")
 
-RECORD = 40
-SFEN_BYTES = 32
-VALUE_MATE_IN_MAX_PLY = 32000 - 246
+DEFAULT_SCALE = 290.0  # --scale を省略したときの値
 MEM_FACTOR = 6  # 1 回に数える局面の大きさに対するピークメモリの倍率 (psv_shuffle.py の重複除去と同じ見積もり)
-
-
-def record_count(path: Path) -> int:
-    """レコード数。末尾が書きかけ (生成中のファイルなど) なら、その分は数えない (読むときも読まない)。"""
-    size = path.stat().st_size
-    if size % RECORD:
-        log.warning("%s: 末尾の %d バイトは書きかけのレコードなので無視します (生成中のファイルなら正常です。"
-                    "生成中でなければ PSV ではないか壊れている可能性があります)", path, size % RECORD)
-    return size // RECORD
-
-
-def expand_inputs(paths: list[Path]) -> list[Path]:
-    """Windows のコマンドプロンプトは *.psv を展開しないので、ワイルドカードはここで展開する。"""
-    out: list[Path] = []
-    for p in paths:
-        if not p.exists() and any(ch in str(p) for ch in "*?["):
-            matched = sorted(glob.glob(str(p)))
-            if not matched:
-                raise SystemExit(f"一致するファイルがありません: {p}")
-            out += [Path(m) for m in matched]
-        else:
-            out.append(p)
-    return out
-
-
-def read_input_list(path: Path) -> list[Path]:
-    """--input-list のテキストファイルから PSV のパスを読む。
-
-    1 行に 1 つ。空行と # で始まる行は飛ばし、前後の空白と "…" の引用符は取る。ワイルドカードも書ける。
-    相対パスはリストファイルのあるフォルダから見た位置。文字コードは UTF-8 (BOM 付きも可) で読み、
-    読めなければ cp932 (Windows のコマンドプロンプトで dir /b /s *.psv > list.txt としたときの文字コード)。
-    """
-    if not path.is_file():
-        raise SystemExit(f"--input-list のファイルが見つかりません: {path}")
-    data = path.read_bytes()
-    try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        try:
-            text = data.decode("cp932")
-        except UnicodeDecodeError:
-            raise SystemExit(f"{path}: UTF-8 でも cp932 でも読めません") from None
-    out: list[Path] = []
-    for line in text.splitlines():
-        s = line.strip().strip('"').strip()
-        if not s or s.startswith("#"):
-            continue
-        p = Path(s)
-        out.append(p if p.is_absolute() else path.parent / p)
-    if not out:
-        raise SystemExit(f"{path} にパスが 1 つも書かれていません")
-    return out
-
-
-def collect_inputs(paths: list[Path], lists: list[Path] | None, warn: Callable[[str], None]) -> list[Path]:
-    """コマンドラインのパスと --input-list のパスをまとめる。
-
-    ワイルドカードを展開し、同じファイルが 2 回以上あれば 1 回にし (2 回読むと同じ局面が重複するため)、
-    見つからないファイルはまとめて報告する。
-    """
-    raw = list(paths)
-    for lst in lists or []:
-        raw += read_input_list(lst)
-    if not raw:
-        raise SystemExit("入力の PSV ファイルを指定してください (ファイル名を並べるか --input-list でリストを渡す)")
-    out: list[Path] = []
-    seen: set[Path] = set()
-    n_dup = 0
-    for p in expand_inputs(raw):
-        r = p.resolve()
-        if r in seen:
-            n_dup += 1
-            continue
-        seen.add(r)
-        out.append(r)
-    if n_dup:
-        warn(f"同じファイルが {n_dup} 回重ねて指定されていたので、1 回だけ読みます")
-    missing = [p for p in out if not p.is_file()]
-    if missing:
-        shown = "\n  ".join(str(p) for p in missing[:10])
-        more = f"\n  ほか {len(missing) - 10} 個" if len(missing) > 10 else ""
-        raise SystemExit(f"入力が見つかりません ({len(missing)} 個):\n  {shown}{more}")
-    return out
-
-
-def record_words(arr: np.ndarray) -> np.ndarray:
-    """(n, 40) uint8 のレコードを (n, 5) の uint64 として見る (連続ならコピーなし)。先頭 4 列が PackedSfen。"""
-    return np.ascontiguousarray(arr).view("<u8")
-
-
-def sfen_hash(chunk: np.ndarray, seed: int = 0) -> np.ndarray:
-    """PackedSfen 32 bytes から 64bit ハッシュを作る (バケット振り分け用。seed が 0 なら値は以前の版と同じ)。"""
-    words = record_words(chunk)
-    with np.errstate(over="ignore"):
-        h = np.full(len(chunk), np.uint64(0x9E3779B97F4A7C15) ^ np.uint64(seed & 0xFFFFFFFFFFFFFFFF))
-        t = np.empty_like(h)
-        for i in range(4):
-            h ^= words[:, i]
-            h *= np.uint64(0xBF58476D1CE4E5B9)
-            np.right_shift(h, np.uint64(31), out=t)
-            h ^= t
-            h *= np.uint64(0x94D049BB133111EB)
-            np.right_shift(h, np.uint64(29), out=t)
-            h ^= t
-    return h
-
-
-_GROUP_K = (np.uint64(0x9E3779B97F4A7C15), np.uint64(0xC2B2AE3D27D4EB4F),
-            np.uint64(0x165667B19E3779F9), np.uint64(0xD6E8FEB86659FD93))
-VERIFY_CHUNK = 1 << 18  # ハッシュの衝突を確かめるときに 1 回に比べる局面数 (一時配列は 2 × 10 MiB)
-
-
-def group_hash(words: np.ndarray) -> np.ndarray:
-    """同一局面をまとめるときに並べ替えに使うハッシュ (PackedSfen の 4 語の積和。psv_shuffle.py と同じ)。"""
-    with np.errstate(over="ignore"):
-        h = words[:, 0] * _GROUP_K[0]
-        t = np.empty_like(h)
-        for j in range(1, 4):
-            np.multiply(words[:, j], _GROUP_K[j], out=t)
-            h += t
-    return h
-
-
-def group_records(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """PackedSfen が同じレコードをまとめる (psv_shuffle.py と同じ方法)。
-
-    戻り値 (first, inv): first は局面ごとの最初のレコードの番号 (最初に現れた順)、inv はレコードごとの局面の番号。
-    以前は np.unique で 32 バイトのキーを並べ替えていた (キーを何度もコピーするので遅く、メモリも多く使う)。
-    64 bit のハッシュで 1 回だけ並べ替え、同じハッシュのレコードが 32 バイトとも一致するかを確かめる
-    (一致しなければ、ハッシュの衝突なので 32 バイトのキーで並べ替え直す)。
-    """
-    n = len(arr)
-    words = record_words(arr)
-    h = group_hash(words)
-    order = np.argsort(h, kind="stable")
-    hs = h[order]
-    del h
-    new = np.empty(n, dtype=bool)
-    new[0] = True
-    np.not_equal(hs[1:], hs[:-1], out=new[1:])
-    del hs
-    collided = False
-    starts = np.flatnonzero(new)
-    gid = np.cumsum(new, dtype=np.int32)
-    gid -= 1
-    first_sorted = order[starts]
-    for a in range(0, n, VERIFY_CHUNK):
-        b = min(n, a + VERIFY_CHUNK)
-        if not np.array_equal(np.take(words, order[a:b], axis=0)[:, :4],
-                              np.take(words, first_sorted[gid[a:b]], axis=0)[:, :4]):
-            collided = True
-            break
-    if collided:
-        log.info("ハッシュの衝突があったので、この %d 局面は 32 バイトのキーで並べ替えます", n)
-        order = np.lexsort((words[:, 3], words[:, 2], words[:, 1], words[:, 0]))
-        new[:] = False
-        new[0] = True
-        for j in range(4):
-            col = words[order, j]
-            new[1:] |= col[1:] != col[:-1]
-            del col
-        first_sorted = order[new]
-        gid = np.cumsum(new, dtype=np.int32)
-        gid -= 1
-    del new, starts
-    by_first = np.argsort(first_sorted)  # 値はすべて異なる
-    renum = np.empty(len(first_sorted), dtype=np.int32)
-    renum[by_first] = np.arange(len(first_sorted), dtype=np.int32)
-    first = first_sorted[by_first]
-    del by_first, first_sorted
-    inv = np.empty(n, dtype=np.int32)
-    inv[order] = renum[gid]
-    return first, inv
 
 
 K_GRID = (0.0, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, math.inf)
@@ -262,9 +87,9 @@ class PriorEstimator:
         if not dup.any():
             return
         n_groups = len(counts)
-        scores = np.ascontiguousarray(arr[:, 32:34]).view("<i2").ravel().astype(np.float64)
+        scores = scores_of(arr).astype(np.float64)
         normal = np.abs(scores) < VALUE_MATE_IN_MAX_PLY
-        x = (arr[:, 38].view(np.int8).astype(np.float64) + 1.0) / 2.0  # 勝ち 1 / 引き分け 0.5 / 負け 0
+        x = (arr[:, RESULT_OFS].view(np.int8).astype(np.float64) + 1.0) / 2.0  # 勝ち 1 / 引き分け 0.5 / 負け 0
         has_mate = np.bincount(inv, weights=~normal, minlength=n_groups) > 0
         n_normal = np.bincount(inv, weights=normal, minlength=n_groups)
         wr = np.where(normal, 1.0 / (1.0 + np.exp(-np.clip(scores, -32000, 32000) / self.scale)), 0.0)
@@ -362,7 +187,7 @@ class Stats:
         """同じ局面が必ずこのブロック内にそろっている前提で集計する。"""
         if len(arr) == 0:
             return
-        first, inv = group_records(arr)
+        first, inv, _ = group_records(arr)
         n = len(first)
         counts = np.bincount(inv, minlength=n)
         self.records += len(arr)
@@ -377,7 +202,7 @@ class Stats:
         if len(sel) == 0:
             return
         if self.top > 0 and len(sel) > self.top:  # このブロックの上位 top 件より下は全体でも上位に入らない
-            # 回数の多い順、同数なら局面のバイト列の小さい順に top 件を選ぶ (以前の版と同じ選び方)。
+            # 回数の多い順、同数なら局面のバイト列の小さい順に top 件を選ぶ。
             # top 番目の回数より多い局面は必ず入るので、並べ替えるのは top 番目と同じ回数の局面がある分だけ
             c = counts[sel]
             kth = np.partition(c, len(c) - self.top)[len(c) - self.top]
@@ -387,9 +212,9 @@ class Stats:
                 o = np.lexsort((kb[:, 3], kb[:, 2], kb[:, 1], kb[:, 0], -counts[sel]))  # big endian = バイト列の順
                 sel = sel[o[:self.top]]
 
-        scores = np.ascontiguousarray(arr[:, 32:34]).view("<i2").ravel().astype(np.int64)
-        ply = np.ascontiguousarray(arr[:, 36:38]).view("<u2").ravel()
-        result = arr[:, 38].view(np.int8)
+        scores = scores_of(arr).astype(np.int64)
+        ply = plies_of(arr)
+        result = arr[:, RESULT_OFS].view(np.int8)
         normal = np.abs(scores) < VALUE_MATE_IN_MAX_PLY
         win = np.bincount(inv, weights=result == 1, minlength=n)
         draw = np.bincount(inv, weights=result == 0, minlength=n)
@@ -441,144 +266,18 @@ class Stats:
         return sorted(self.rows.items(), key=lambda kv: (-kv[1][0], kv[0]))
 
 
-def read_exact(f, out: np.ndarray) -> None:
-    """f (バッファなしの FileIO) から out の大きさ分をそのまま out に読み込む (余分なコピーなし)。"""
-    mv = memoryview(out).cast("B")
-    got = 0
-    while got < len(mv):
-        k = f.readinto(mv[got:])
-        if not k:
-            raise SystemExit(f"{f.name}: 読み込みの途中でファイルが終わりました (実行中に短くなった可能性があります)")
-        got += k
-
-
-def count_in_memory(inputs: list[Path], counts: list[int], stats: Stats) -> None:
-    arr = np.empty((sum(counts), RECORD), dtype=np.uint8)
-    pos = 0
-    for p, n in zip(inputs, counts):
-        with open(p, "rb", buffering=0) as f:
-            read_exact(f, arr[pos:pos + n])
-        pos += n
-    stats.add_block(arr)
-
-
-WRITE_CHUNK = 1 << 16  # バケットに書き出すときに 1 回に取り出す局面数
-
-
-MAX_OPEN_BUCKETS = 900  # 同時に開く一時ファイルの数の上限 (OS のファイル数の上限に収める)
-RESPLIT_SLACK = 1.5  # バケットが予定の大きさのこの倍を超えたら、さらに分けてから数える
-
-
-def split_bucket(path: Path, size: int, k: int, level: int, buf_records: int) -> tuple[list[Path], np.ndarray]:
-    """バケットの一時ファイルを、1 段目と違う seed のハッシュで k 個にさらに分ける (同じ局面は同じ小分けに入る)。"""
-    sub_paths = [path.with_name(f"{path.stem}_{j:03d}.bin") for j in range(k)]
-    sizes = np.zeros(k, dtype=np.int64)
-    files = [open(q, "wb") for q in sub_paths]
-    try:
-        buf = np.empty((max(1, min(buf_records, size)), RECORD), dtype=np.uint8)
-        wbuf = np.empty((WRITE_CHUNK, RECORD), dtype=np.uint8)
-        with open(path, "rb", buffering=0) as f:
-            done = 0
-            while done < size:
-                n = min(len(buf), size - done)
-                chunk = buf[:n]
-                read_exact(f, chunk)
-                ids = (sfen_hash(chunk, 0x9E3779B97F4A7C15 * level) % np.uint64(k)).astype(np.uint16)
-                order = np.argsort(ids, kind="stable")
-                cnt = np.bincount(ids, minlength=k)
-                bounds = np.zeros(k + 1, dtype=np.int64)
-                np.cumsum(cnt, out=bounds[1:])
-                sizes += cnt
-                for j in np.flatnonzero(cnt).tolist():
-                    idx = order[bounds[j]:bounds[j + 1]]
-                    for a in range(0, len(idx), WRITE_CHUNK):
-                        part = idx[a:a + WRITE_CHUNK]
-                        out = wbuf[:len(part)]
-                        np.take(chunk, part, axis=0, out=out)
-                        files[j].write(out)
-                done += n
-    finally:
-        for fp in files:
-            fp.close()
-    path.unlink()
-    return sub_paths, sizes
-
-
-def count_external(inputs: list[Path], counts: list[int], stats: Stats, n_buckets: int, chunk_records: int,
-                   tmpdir: Path, budget_records: int | None = None) -> None:
-    """budget_records: 1 回にメモリで数えてよいレコード数の目安。バケットがこの RESPLIT_SLACK 倍を超えたら
-    (同じ局面がとても多いときや、バケットの数を上限で抑えたとき)、さらに小分けにしてから数える。"""
-    sizes_all = np.zeros(n_buckets, dtype=np.int64)
-    with tempfile.TemporaryDirectory(prefix="psv_dup_stats_", dir=tmpdir) as td:
-        paths = [Path(td) / f"bucket_{i:05d}.bin" for i in range(n_buckets)]
-        files = [open(bp, "wb") for bp in paths]
-        try:
-            t0 = time.monotonic()
-            buf = np.empty((min(chunk_records, max(counts)), RECORD), dtype=np.uint8)
-            wbuf = np.empty((WRITE_CHUNK, RECORD), dtype=np.uint8)
-            for path, total in zip(inputs, counts):
-                with open(path, "rb", buffering=0) as f:
-                    done = 0
-                    while done < total:
-                        n = min(len(buf), total - done)
-                        chunk = buf[:n]
-                        read_exact(f, chunk)
-                        ids = (sfen_hash(chunk) % np.uint64(n_buckets)).astype(np.uint16)
-                        order = np.argsort(ids, kind="stable")  # 16 bit の安定ソートは基数ソートになる
-                        sizes = np.bincount(ids, minlength=n_buckets)
-                        del ids
-                        sizes_all += sizes
-                        bounds = np.zeros(n_buckets + 1, dtype=np.int64)
-                        np.cumsum(sizes, out=bounds[1:])
-                        for b in np.flatnonzero(sizes).tolist():
-                            idx = order[bounds[b]:bounds[b + 1]]
-                            for a in range(0, len(idx), WRITE_CHUNK):
-                                part = idx[a:a + WRITE_CHUNK]
-                                out = wbuf[:len(part)]
-                                np.take(chunk, part, axis=0, out=out)
-                                files[b].write(out)
-                        del order
-                        done += n
-                log.info("振り分け: %s (%d 局面) 済 %.0fs", path, total, time.monotonic() - t0)
-            # buf・wbuf・order の一部を指したままだと、del してもそのメモリが空かない
-            chunk = idx = part = out = None
-            del buf, wbuf, chunk, idx, part, out
-        finally:
-            for f in files:
-                f.close()
-        limit = int(budget_records * RESPLIT_SLACK) if budget_records else None
-        cap = int(sizes_all.max()) if limit is None else min(int(sizes_all.max()), limit)
-        state = {"bbuf": np.empty((max(1, cap), RECORD), dtype=np.uint8), "resplit": 0, "big": 0}
-
-        def process(bp: Path, size: int, level: int) -> None:
-            if limit is not None and size > limit and level < 4:
-                k = min(MAX_OPEN_BUCKETS, max(2, math.ceil(size / budget_records)))
-                subs, sub_sizes = split_bucket(bp, size, k, level + 1, chunk_records)
-                state["resplit"] += 1
-                next_level = level + 1 if int(sub_sizes.max()) < 0.9 * size else 4  # 同じ局面ばかりなら分けない
-                for j in range(k):
-                    process(subs[j], int(sub_sizes[j]), next_level)
-                return
-            if size > len(state["bbuf"]):
-                state["big"] = max(state["big"], size)
-                state["bbuf"] = None
-                state["bbuf"] = np.empty((size, RECORD), dtype=np.uint8)
-            arr = state["bbuf"][:size]
-            with open(bp, "rb", buffering=0) as f:
-                read_exact(f, arr)
+def count_all(inputs: list[Path], counts: list[int], stats: Stats, plan: BucketPlan | None) -> None:
+    """全部をメモリに読むか (plan が None)、バケットに分けて数える。"""
+    if plan is None:
+        arr = np.empty((sum(counts), RECORD), dtype=np.uint8)
+        for _ in read_into(inputs, counts, arr):
+            pass
+        stats.add_block(arr)
+        return
+    with contextlib.closing(iter_buckets(inputs, counts, plan, "psv_dup_stats_", hash_assign())) as buckets:
+        for arr in buckets:
             stats.add_block(arr)
-            del arr
-            bp.unlink()
-
-        for k, bp in enumerate(paths, 1):
-            process(bp, int(sizes_all[k - 1]), 0)
-            if k % max(1, n_buckets // 10) == 0 or k == n_buckets:
-                log.info("集計: %d/%d バケット", k, n_buckets)
-        if state["resplit"]:
-            log.info("大きすぎるバケット %d 個は、さらに小分けにして数えました", state["resplit"])
-        if state["big"]:
-            log.warning("同じ局面がとても多いバケットがあり、%d 局面 (%.1f GiB) を 1 度にメモリで数えました",
-                        state["big"], state["big"] * RECORD / 2**30)
+            del arr  # 次のバケットを読む前に手放す
 
 
 def wilson(w: float, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -614,9 +313,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-rows", type=int, default=10_000_000,
                    help="--top 0 のとき、一覧に残す局面の上限 (超えたら回数の多い順にこの数だけ残す。メモリが尽きないように。"
                         "0 で上限なし)。1 局面あたり数百バイト使う")
-    p.add_argument("--scale", type=float, default=290.0,
+    p.add_argument("--scale", type=float, default=None,
                    help="勝率 ↔ 評価値の係数: 評価値 = SCALE × log(p / (1 − p))。学習の設定 "
-                        "(BulletOu の wrm_target_scaling、psv_shuffle の --dedup-scale) に合わせる")
+                        "(BulletOu の wrm_target_scaling、psv_shuffle の --dedup-scale) に合わせる。"
+                        f"省略時は {DEFAULT_SCALE:g} (使うときは警告を出す)")
     p.add_argument("--memory-mib", type=int, default=4096,
                    help="使ってよいメモリの目安 (MiB)。入力合計がこの 1/6 以下ならメモリ上で一括で数える")
     p.add_argument("--tmpdir", type=Path, default=None, help="一時ファイルの置き場所 (省略時は最初の入力と同じディレクトリ)")
@@ -624,18 +324,25 @@ def main(argv: list[str] | None = None) -> int:
                    help="psv_shuffle.py の --dedup-result-prior K に向いた値を、重複局面の勝敗から推定して表示する "
                         "(--scale は psv_shuffle の --dedup-scale と同じ値にする)")
     p.add_argument("--prior-seed", type=int, default=0, help="--estimate-prior で記録を半分に分ける乱数の seed")
+    p.add_argument("--no-disk-check", action="store_true",
+                   help="始める前のディスクの空きの確認をしない (圧縮したドライブなど、足りると分かっているとき)")
     p.add_argument("--force", action="store_true", help="出力ファイルが既にあっても上書きする")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
 
     if args.out is None and args.startpos_out is None:
         log.warning("--out も --startpos-out も指定がないので、集計の概要だけを表示します")
+    if args.scale is None:
+        if args.out is not None or args.estimate_prior:
+            log.warning("--scale が指定されていないので %g を使います。psv_fit_scale.py で測った S (psv_shuffle.py の "
+                        "--dedup-scale と同じ値) を指定してください (--estimate-prior の K や、一覧の「勝率からの評価値」が変わります)",
+                        DEFAULT_SCALE)
+        args.scale = DEFAULT_SCALE
     if args.min_count < 1 or args.top < 0 or args.scale <= 0 or args.max_rows < 0:
         raise SystemExit("--min-count は 1 以上、--top と --max-rows は 0 以上、--scale は正の値を指定してください")
-    inputs = collect_inputs(args.inputs, args.input_list, log.warning)
-    for out in (args.out, args.startpos_out):
-        if out is not None and out.exists() and not args.force:
-            raise SystemExit(f"出力ファイルが既にあります (上書きするなら --force): {out}")
+    mem = check_memory_mib(args.memory_mib)
+    inputs = collect_inputs(args.inputs, args.input_list)
+    check_outputs([args.out, args.startpos_out], inputs + list(args.input_list or []), args.force)
     try:
         import cshogi
     except ImportError:
@@ -643,26 +350,16 @@ def main(argv: list[str] | None = None) -> int:
 
     counts = [record_count(x) for x in inputs]
     total = sum(counts)
-    total_bytes = total * RECORD
-    mem = args.memory_mib * 1024 * 1024
-    log.info("入力 %d ファイル, %d 局面 (%.2f GiB)", len(inputs), total, total_bytes / 2**30)
+    log.info("入力 %d ファイル, %d 局面 (%.2f GiB)", len(inputs), total, total * RECORD / 2**30)
     prior = PriorEstimator(args.scale, args.prior_seed) if args.estimate_prior else None
     stats = Stats(args.top, args.min_count, prior, args.max_rows)
     # --estimate-prior は局面ごとに浮動小数の配列を何本か使うので、その分を見込む
     factor = MEM_FACTOR + (3 if prior is not None else 0)
-    if total_bytes * factor <= mem:
-        count_in_memory(inputs, counts, stats)
-    else:
-        n_buckets = max(2, math.ceil(total_bytes * factor / mem))
-        budget_records = max(1, mem // factor // RECORD)
-        if n_buckets > MAX_OPEN_BUCKETS:
-            # 一時ファイルを同時に開くので、OS のファイル数の上限に収まる数にして、あとでさらに小分けにする
-            log.info("バケットが %d 個要るので、%d 個に分けてから、それぞれをさらに小分けにします", n_buckets, MAX_OPEN_BUCKETS)
-            n_buckets = MAX_OPEN_BUCKETS
-        tmpdir = (args.tmpdir or inputs[0].parent).resolve()
-        tmpdir.mkdir(parents=True, exist_ok=True)  # 無ければ作る
-        log.info("バケットに分けて数えます: %d バケット, 一時ディレクトリ %s", n_buckets, tmpdir)
-        count_external(inputs, counts, stats, n_buckets, max(1024, mem // 4 // RECORD), tmpdir, budget_records)
+    plan = plan_buckets(total, mem, factor, args.tmpdir or inputs[0].parent)
+    if plan is not None:
+        log.info("バケットに分けて数えます: %d バケット, 一時ディレクトリ %s", plan.n_buckets, plan.tmpdir)
+        check_disk_space([(plan.tmpdir, total * RECORD, "一時ファイル")], args.no_disk_check)
+    count_all(inputs, counts, stats, plan)
 
     labels = ["1 回", "2〜9 回", "10〜99 回", "100〜999 回", "1000〜9999 回", "10000 回以上"]
     log.info("局面 %d, 異なる局面 %d (2 回以上出た局面のレコードは全体の %.1f%%)",
@@ -712,12 +409,12 @@ def main(argv: list[str] | None = None) -> int:
     header = ["順位", "回数", "勝ち", "引き分け", "負け", "勝率", "平均評価値", "勝率からの評価値",
               "勝率95%下限", "勝率95%上限", "評価値95%下限", "評価値95%上限", "詰みスコア数", "最小手数", "sfen"]
     if args.out:
-        with open(args.out, "w", encoding="utf-8-sig", newline="\n") as f:  # BOM 付き: Excel で文字化けしない
+        with replacing(args.out) as tmp, open(tmp, "w", encoding="utf-8-sig", newline="\n") as f:  # BOM 付き: Excel で文字化けしない
             f.write("\t".join(header) + "\n")
             f.write("".join(line + "\n" for line in out_lines))
         log.info("一覧 %d 局面 → %s", len(out_lines), args.out)
     if args.startpos_out:
-        with open(args.startpos_out, "w", encoding="utf-8", newline="\n") as f:
+        with replacing(args.startpos_out) as tmp, open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(f"# psv_dup_stats.py: {len(sfens)} 局面 (--min-count {args.min_count} --top {args.top})\n")
             f.write("".join(f"sfen {s}\n" for _, s in sfens))
         log.info("開始局面 %d 局面 → %s", len(sfens), args.startpos_out)

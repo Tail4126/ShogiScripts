@@ -14,7 +14,7 @@
 (Texel tuning の K 推定と同じ考え方)。詰みスコアは勝率に情報がないので除外する。
 引き分けの扱い (--draws):
   skip  勝ち・負けの局面だけで推定する (既定。BulletOu の --analyze-score-winrate と同じ)
-  half  引き分けを勝率 0.5 として含める (以前の既定)
+  half  引き分けを勝率 0.5 として含める
 引き分けが評価値によらずほぼ一定の割合で起きる (最大手数・千日手で終わる) データでは、half にすると
 大差の局面の「0.5」が混ざってカーブが平らになり、S が 1 割ほど大きく出る。両方の値を表示するので、
 評価値帯ごとの引き分け率の列を見て選ぶ。
@@ -44,7 +44,7 @@ S の探索は、同じ (評価値, 勝敗) の局面をまとめてから行う
 抜き出した局面は 1 つ 150 バイトほどメモリを使うので、--sample が --memory-mib (既定 4096、約 2,800 万局面) に
 収まらないときは、収まる数を一様に抜き出す (数十億局面に --sample 1000000000000 を付けても落ちない)。
 
-必要なもの: Python 3.15 (3.10 以降なら動く), ``pip install numpy``
+必要なもの: Python 3.15 (3.10 以降なら動く), ``pip install numpy``、同じフォルダの psvlib
            (グラフを書くときだけ ``pip install matplotlib``)
 
 例:
@@ -56,110 +56,32 @@ from __future__ import annotations
 
 import argparse
 import csv
-import glob
 import json
 import sys
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
 
-RECORD = 40
-VALUE_MATE_IN_MAX_PLY = 32000 - 246
-# yo_selfplay_psv.py / psv_shuffle.py が「確定しない詰み」などを詰みの範囲に入れないために書く上限値。
+from psvlib.psv_common import (RECORD, RESULT_OFS, SCORE_LIMIT, VALUE_MATE_IN_MAX_PLY, collect_inputs, open_records,
+                               plies_of, record_count, scores_of)
+
+# SCORE_LIMIT は、yo_selfplay_psv.py / psv_shuffle.py が「確定しない詰み」などを詰みの範囲に入れないために書く上限値。
 # 勝敗と結びつかない値なので、0.3% 混ざるだけで S の推定が大きくずれる
-SCORE_LIMIT = VALUE_MATE_IN_MAX_PLY - 1
 
 
-def expand_inputs(paths: list[Path]) -> list[Path]:
-    """Windows のコマンドプロンプトは *.psv を展開しないので、ワイルドカードはここで展開する。"""
-    out: list[Path] = []
-    for p in paths:
-        if not p.exists() and any(ch in str(p) for ch in "*?["):
-            matched = sorted(glob.glob(str(p)))
-            if not matched:
-                raise SystemExit(f"一致するファイルがありません: {p}")
-            out += [Path(m) for m in matched]
-        else:
-            out.append(p)
-    return out
-
-
-def read_input_list(path: Path) -> list[Path]:
-    """--input-list のテキストファイルから PSV のパスを読む。
-
-    1 行に 1 つ。空行と # で始まる行は飛ばし、前後の空白と "…" の引用符は取る。ワイルドカードも書ける。
-    相対パスはリストファイルのあるフォルダから見た位置。文字コードは UTF-8 (BOM 付きも可) で読み、
-    読めなければ cp932 (Windows のコマンドプロンプトで dir /b /s *.psv > list.txt としたときの文字コード)。
-    """
-    if not path.is_file():
-        raise SystemExit(f"--input-list のファイルが見つかりません: {path}")
-    data = path.read_bytes()
-    try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        try:
-            text = data.decode("cp932")
-        except UnicodeDecodeError:
-            raise SystemExit(f"{path}: UTF-8 でも cp932 でも読めません") from None
-    out: list[Path] = []
-    for line in text.splitlines():
-        s = line.strip().strip('"').strip()
-        if not s or s.startswith("#"):
-            continue
-        p = Path(s)
-        out.append(p if p.is_absolute() else path.parent / p)
-    if not out:
-        raise SystemExit(f"{path} にパスが 1 つも書かれていません")
-    return out
-
-
-def collect_inputs(paths: list[Path], lists: list[Path] | None, warn: Callable[[str], None]) -> list[Path]:
-    """コマンドラインのパスと --input-list のパスをまとめる。
-
-    ワイルドカードを展開し、同じファイルが 2 回以上あれば 1 回にし (2 回読むと同じ局面が重複するため)、
-    見つからないファイルはまとめて報告する。
-    """
-    raw = list(paths)
-    for lst in lists or []:
-        raw += read_input_list(lst)
-    if not raw:
-        raise SystemExit("入力の PSV ファイルを指定してください (ファイル名を並べるか --input-list でリストを渡す)")
-    out: list[Path] = []
-    seen: set[Path] = set()
-    n_dup = 0
-    for p in expand_inputs(raw):
-        r = p.resolve()
-        if r in seen:
-            n_dup += 1
-            continue
-        seen.add(r)
-        out.append(r)
-    if n_dup:
-        warn(f"同じファイルが {n_dup} 回重ねて指定されていたので、1 回だけ読みます")
-    missing = [p for p in out if not p.is_file()]
-    if missing:
-        shown = "\n  ".join(str(p) for p in missing[:10])
-        more = f"\n  ほか {len(missing) - 10} 個" if len(missing) > 10 else ""
-        raise SystemExit(f"入力が見つかりません ({len(missing)} 個):\n  {shown}{more}")
-    return out
+def note(message: str) -> None:
+    print(f"注意: {message}", file=sys.stderr)
 
 
 def load_sample(paths: list[Path], n: int, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
     """全ファイルから一様に n 件 (以下) を抜き出す。抜き出したレコードと、全ファイルを通した番号 (昇順) を返す。"""
-    sizes = []
-    for p in paths:
-        size = p.stat().st_size
-        if size % RECORD:  # 生成中のファイルは末尾のレコードが書きかけのことがある
-            print(f"注意: {p} の末尾 {size % RECORD} バイトは書きかけのレコードなので無視します "
-                  "(生成中のファイルなら正常です)", file=sys.stderr)
-        sizes.append(size // RECORD)
+    sizes = [record_count(p, note) for p in paths]
     total = sum(sizes)
     if total == 0:
         raise SystemExit("局面が 1 つもありません")
     take = min(n, total)
     if total <= (1 << 26) or take <= total // 50:
-        idx = np.sort(rng.choice(total, size=take, replace=False))  # 以前の版と同じ選び方
+        idx = np.sort(rng.choice(total, size=take, replace=False))
     elif take >= total:
         idx = np.arange(total, dtype=np.int64)
     else:
@@ -175,9 +97,7 @@ def load_sample(paths: list[Path], n: int, rng: np.random.Generator) -> tuple[np
         a, b = np.searchsorted(idx, [offset, offset + size])
         sel = idx[a:b] - offset
         if len(sel):
-            # 形は数えたレコード数で決める (生成中でファイルが伸びていても、書きかけの末尾を読まない)
-            mm = np.memmap(p, dtype=np.uint8, mode="r", shape=(size, RECORD))
-            out.append(np.asarray(mm[sel]))
+            out.append(np.asarray(open_records(p, size)[sel]))
         offset += size
     return np.concatenate(out), idx
 
@@ -191,8 +111,7 @@ def looks_shuffled(paths: list[Path], n: int = 200_000) -> bool | None:
     n = min(n, size)
     if n < 1000:
         return None
-    mm = np.memmap(paths[0], dtype=np.uint8, mode="r", shape=(n, RECORD))
-    ply = np.ascontiguousarray(mm[:, 36:38]).view("<u2").ravel().astype(np.int64)
+    ply = plies_of(open_records(paths[0], n)).astype(np.int64)
     return float(np.mean(np.diff(ply) < 0)) > 0.10
 
 
@@ -412,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
                         "生成スクリプトが確定しない詰みなどに書く上限値を除外する)")
     p.add_argument("--draws", choices=["skip", "half"], default="skip",
                    help="引き分けの扱い。skip=勝ち・負けの局面だけで推定 (BulletOu と同じ), "
-                        "half=引き分けを勝率 0.5 として含める (以前の既定)。どちらを選んでも両方の値を表示する")
+                        "half=引き分けを勝率 0.5 として含める。どちらを選んでも両方の値を表示する")
     p.add_argument("--skip-draws", action="store_true",
                    help="--draws skip と同じ (互換のため残している。今は既定)")
     p.add_argument("--current-fv-scale", type=float, default=None, metavar="F",
@@ -448,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
     cuts = parse_cuts(args.phase_cuts)
 
     rng = np.random.default_rng(args.seed)
-    paths = collect_inputs(args.inputs, args.input_list, lambda m: print(f"注意: {m}", file=sys.stderr))
+    paths = collect_inputs(args.inputs, args.input_list, note)
     cap = max(1000, args.memory_mib * 2**20 // BYTES_PER_SAMPLE)
     n_sample = args.sample
     if n_sample > cap:
@@ -459,9 +378,9 @@ def main(argv: list[str] | None = None) -> int:
                   f"1 局面あたり {BYTES_PER_SAMPLE} バイトほど使います)", file=sys.stderr)
         n_sample = cap
     arr, rec_idx = load_sample(paths, n_sample, rng)
-    scores = np.ascontiguousarray(arr[:, 32:34]).view("<i2").ravel().astype(np.float64)
-    ply = np.ascontiguousarray(arr[:, 36:38]).view("<u2").ravel()
-    raw_result = arr[:, 38].view(np.int8)
+    scores = scores_of(arr).astype(np.float64)
+    ply = plies_of(arr)
+    raw_result = arr[:, RESULT_OFS].view(np.int8)
     result = raw_result.astype(np.float64)
 
     n_bad = int(np.count_nonzero(~np.isin(raw_result, (-1, 0, 1))))
