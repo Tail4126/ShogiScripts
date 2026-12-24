@@ -1,196 +1,170 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 USI エンジン同士の対局 (自己対局) を行い、勝率・Elo・SPRT を出す。
 
-  - 開始局面ファイルの各局面を、先後を入れ替えて2局ずつ指す (ペアで評価するので偏りが出にくい)
+  - 開始局面ファイル (--openings) の各局面を、先後を入れ替えて2局ずつ指す (ペアで評価するので偏りが出にくい)
   - 複数の対局を並列に実行できる (--concurrency)
   - 持ち時間 : --nodes (ノード数固定) / --byoyomi / --time + --byoyomi / --time + --inc
   - 終局判定 (cshogi を使用):
       投了, 詰み, 反則手, 入玉宣言 (bestmove win。条件を満たさなければ反則負け),
       千日手 (同一局面4回。連続王手の千日手は王手をかけ続けた側の負け), 最大手数, 時間切れ
+      最大手数 (--max-plies) は、エンジンにも MaxMovesToDraw で伝える (そのオプションがあり、--option で指定していないとき)
   - 結果 : エンジン1から見た勝敗・先後別の成績・Elo と 95% 信頼区間・LOS・SPRT (任意)
-  - 棋譜 : floodgate と同じ形の CSA で1局1ファイル (--kifu-dir。kifu_convert.py の CSA の書き方を使う。
-          指した側の評価値は「'** 評価値 読み筋」(先手から見た値)、詰みは floodgate と同じく %TORYO)
+  - 棋譜 : floodgate と同じ形の CSA で1局1ファイル (--kifu-dir。指した側の評価値は「'** 評価値 読み筋」(先手から見た値)、
+          詰みは floodgate と同じく %TORYO)
   - 1局終わるごとの行に、残り時間と終了予定時刻の目安を出す (全スレッドが1局ずつ終えてから。
     SPRT で打ち切ったときは、それより早く終わる)
 
-必要なもの: Python 3.15 (3.10 以降なら動く), cshogi   (pip install cshogi)
+同じ棋譜になった対局
+  --nodes で Threads=1 なら、エンジンは同じ局面でいつも同じ手を指すので、開始局面が足りないと同じ対局の繰り返しになる。
+  数えると、信頼区間や SPRT が実際より確かに見えてしまうので、同じ棋譜 (エンジン1の先後も同じもの) は2局目から集計に入れない。
+  同じ棋譜が続いたら、そこで止める。
+
+中断と再開
+  結果のファイル (--json。省略すると --kifu-dir の中の match.json) に、数秒ごとに途中の結果を保存する。同じコマンドで
+  もう一度実行すると、残りの対局だけを指して、前の分と合わせて集計する。--games を増やせば、続きを指せる。
+  エンジン・評価関数・思考量・開始局面などが前回と違うときは、違う条件の対局が混ざらないように止める。
+  最初からやり直すときは --restart (前の結果と、その棋譜を消す)。Ctrl+C を押すと、指している対局は捨てて、すぐに止まる。
+
+必要なもの: Python 3.15 (3.10 以降なら動く), cshogi, numpy。共通の部品のフォルダ psvlib を、同じフォルダに置いて使う
 """
 
 import argparse
 import datetime
+import hashlib
 import json
+import logging
 import math
-import os
 import queue
 import random
-import subprocess
 import sys
 import threading
 import time
 import traceback
+from pathlib import Path
+
+from psvlib import kifu_formats as kf
+from psvlib.psv_common import CtrlC, fmt_clock, fmt_dur, json_clean, save_json
+from psvlib.usi_engine import READY_TIMEOUT, EngineError, EngineTimeout, UsiEngine, check_engine, parse_options
 
 try:
     import cshogi
-except ImportError:
-    sys.exit("error: cshogi がありません。 pip install cshogi でインストールしてください。")
+except ImportError:  # main で知らせる
+    cshogi = None
+
+BLACK, WHITE = 0, 1  # cshogi の番号と同じ
 
 
 # ---------------------------------------------------------------------------
-#  USI エンジン
+#  エンジン
 # ---------------------------------------------------------------------------
 
-class EngineError(Exception):
-    pass
+GO_GRACE = 30.0  # 持ち時間を使い切ってから、応答しなくなったとみなすまでの秒数
+MATE_SCORE = 100000  # 評価値による判定 (--adj-score) で使う、詰みの値
 
-
-ALL_ENGINES = []
+ALL_ENGINES = set()
 ALL_ENGINES_LOCK = threading.Lock()
 INTERRUPTED = threading.Event()  # Ctrl+C で中断した (そのとき指していた対局は集計しない。エンジンも再起動しない)
 
 
-class Engine:
-    """USI エンジンを子プロセスで動かす。出力は別スレッドで読んでキューに貯める。"""
+class EngineSpec:
+    """--engine1 / --engine2 の指定。"""
 
-    def __init__(self, path, options, cwd=None, name=None):
-        self.path = os.path.abspath(path)
-        self.options = options
-        self.cwd = cwd or os.path.dirname(self.path)
+    def __init__(self, path, options, cwd, name):
+        self.path = Path(path).resolve()
+        if not self.path.is_file():
+            raise SystemExit(f"エンジンが見つかりません: {path}")
+        self.cwd = Path(cwd).resolve() if cwd else self.path.parent
+        if not self.cwd.is_dir():
+            raise SystemExit(f"エンジンを起動するフォルダがありません: {cwd}")
+        self.options = parse_options(options)
         self.name = name
-        self.proc = None
-        self.lines = None
-        self.start()
 
-    def who(self):
-        return self.name or os.path.basename(self.path)
+    def prepare(self, max_plies):
+        """--option の名前を確かめ、最大手数を伝えるオプションを足す。"""
+        names = check_engine(self.path, self.cwd, self.options)
+        if "MaxMovesToDraw" in names and "maxmovestodraw" not in {k.lower() for k in self.options}:
+            self.options["MaxMovesToDraw"] = str(max_plies)
+
+    def settings(self):
+        """再開のときに、前回と同じエンジンかを確かめるための記録。実行ファイルと評価関数は、大きさと日時で見分ける。"""
+        opts = {k.lower(): v for k, v in self.options.items()}
+        files = [self.path]
+        for base in (self.cwd, self.path.parent):
+            if (folder := base / opts.get("evaldir", "eval")).is_dir():
+                files += sorted(f for f in folder.iterdir() if f.is_file())
+                break
+        return {"path": str(self.path), "cwd": str(self.cwd), "options": [f"{k}={v}" for k, v in self.options.items()],
+                "files": [f"{f.name} ({f.stat().st_size:,} バイト, {datetime.datetime.fromtimestamp(int(f.stat().st_mtime))})"
+                          for f in files]}
+
+
+class Engine:
+    """対局に使うエンジン。止まったら起動し直せる。"""
+
+    def __init__(self, spec):
+        self.spec = spec
+        self.usi = None
+        self.start()
+        self.name = spec.name or self.usi.id_name or spec.path.name
 
     def start(self):
-        # 起動と ALL_ENGINES への登録は、中断の処理 (main) と同じロックの中で行う
+        # 起動と ALL_ENGINES への登録は、中断の処理 (interrupt) と同じロックの中で行う
         # (中断のあとに起動したり、起動したのに中断の処理で止められなかったりしないように)
         with ALL_ENGINES_LOCK:
             if INTERRUPTED.is_set():
-                raise EngineError(f"{self.who()}: 中断したので起動しません")
-            try:
-                self.proc = subprocess.Popen([self.path], cwd=self.cwd, stdin=subprocess.PIPE,
-                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                             text=True, encoding="utf-8", errors="replace", bufsize=1)
-            except OSError as e:
-                raise EngineError(f"{self.path} ({e})")
-            if self not in ALL_ENGINES:
-                ALL_ENGINES.append(self)
-        self.lines = queue.Queue()
-        # 読み取りスレッドには、このプロセスとこのキューを渡す。self.lines を参照すると、再起動したあとに
-        # 古いプロセスの EOF が新しいキューに入り、新しいエンジンが「終了しました」と誤判定される
-        threading.Thread(target=self._reader, args=(self.proc, self.lines), daemon=True).start()
-        self.send("usi")
-        name = None
-        for line in self._until("usiok", 60):
-            if line.startswith("id name "):
-                name = line[len("id name "):].strip()
-        self.name = self.name or name or os.path.basename(self.path)
-        for k, v in self.options:
-            self.send(f"setoption name {k} value {v}")
+                raise EngineError("中断したので起動しません")
+            self.usi = UsiEngine(self.spec.path, self.spec.cwd, list(self.spec.options.items()),
+                                 self.spec.name or self.spec.path.name, timeout=GO_GRACE, prefer_exact=True)
+            ALL_ENGINES.add(self)
 
-    @staticmethod
-    def _reader(proc, lines):
-        for line in proc.stdout:
-            lines.put(line.rstrip("\r\n"))
-        lines.put(None)  # EOF
+    def isready(self):
+        self.usi.send("isready")
+        self.usi.wait_for("readyok", READY_TIMEOUT)
 
-    def send(self, cmd):
-        try:
-            self.proc.stdin.write(cmd + "\n")
-            self.proc.stdin.flush()
-        except (BrokenPipeError, OSError, ValueError) as e:  # ValueError : 中断の処理で stdin を閉じた
-            raise EngineError(f"{self.who()}: 書き込みに失敗しました ({e})")
+    def new_game(self):
+        self.isready()
+        self.usi.send("usinewgame")
 
-    def _until(self, prefix, timeout):
-        """prefix で始まる行が来るまでの行を返す (その行を含む)"""
-        out = []
-        deadline = time.monotonic() + timeout
-        while True:
-            rest = deadline - time.monotonic()
-            if rest <= 0:
-                raise EngineError(f"{self.who()}: '{prefix}' が {timeout:.0f} 秒以内に返ってきません")
-            try:
-                line = self.lines.get(timeout=rest)
-            except queue.Empty:
-                continue
-            if line is None:
-                raise EngineError(f"{self.who()}: エンジンが終了しました")
-            out.append(line)
-            if line.startswith(prefix):
-                return out
-
-    def isready(self, timeout=300):
-        self.send("isready")
-        self._until("readyok", timeout)
-
-    def go(self, position, go_args, timeout):
-        """bestmove と、最後に出た評価値 (cp。詰みは ±100000) と経過時間 (ms) と、
-        棋譜用の評価値 (USI の「cp 12」「mate 5」など) と読み筋 (bestmove から) を返す"""
-        self.send(f"position {position}")
-        t0 = time.monotonic()
-        self.send(f"go {go_args}")
-        lines = self._until("bestmove", timeout)
-        elapsed = int((time.monotonic() - t0) * 1000)
-        score = None
-        exact = None  # lowerbound / upperbound の付かない最後の評価値 (あればこちらを使う)
-        usi = exact_usi = None
-        pv = exact_pv = []
-        for line in lines:
-            if line.startswith("info") and " score " in line:
-                tok = line.split()
-                try:
-                    i = tok.index("score")
-                    if tok[i + 1] == "cp":
-                        v = int(tok[i + 2])
-                    elif tok[i + 1] == "mate":
-                        m = tok[i + 2]
-                        v = -100000 if m.startswith("-") else 100000
-                    else:
-                        continue
-                except (ValueError, IndexError):
-                    continue
-                score = v
-                usi = f"{tok[i + 1]} {tok[i + 2]}"
-                pv = tok[tok.index("pv") + 1:] if "pv" in tok else []
-                if "lowerbound" not in tok and "upperbound" not in tok:
-                    exact, exact_usi, exact_pv = v, usi, pv
-                else:
-                    usi += " lowerbound" if "lowerbound" in tok else " upperbound"
-        if exact is not None:
-            score, usi, pv = exact, exact_usi, exact_pv  # 評価値による判定 (--adj-score) に bound 付きの値を使わない
-        tok = lines[-1].split()
-        return (tok[1] if len(tok) > 1 else "resign"), score, elapsed, (usi, pv)
+    def go(self, position, go_args, extra_wait):
+        """(bestmove, 評価値 (cp。詰みは ±MATE_SCORE。なければ None), 経過時間 (ms),
+        (棋譜用の評価値 (USI の「cp 12」「mate 5」など), 読み筋 (bestmove から)))"""
+        r = self.usi.go(f"position {position}", go_args, extra_wait)
+        ms = int(r.elapsed * 1000)
+        if r.score is None:
+            return r.bestmove, None, ms, (None, [])
+        if r.score.kind == "mate":
+            value = -MATE_SCORE if r.score.raw.startswith("-") else MATE_SCORE
+        else:
+            value = int(r.score.raw)
+        toks = r.line.split()
+        return r.bestmove, value, ms, (str(r.score), toks[toks.index("pv") + 1:] if "pv" in toks else [])
 
     def gameover(self, result):
         try:
-            self.send(f"gameover {result}")
+            self.usi.send(f"gameover {result}")
         except EngineError:
             pass
 
-    def quit(self):
-        try:
-            self.send("quit")
-            self.proc.wait(timeout=10)
-        except Exception:
-            self.kill()
-
-    def kill(self):
-        try:
-            self.proc.kill()
-        except Exception:
-            pass
-        try:  # 書けなかったコマンドが残っていると、終了時に BrokenPipeError の警告が出るので閉じておく
-            self.proc.stdin.close()
-        except Exception:
-            pass
+    def quit(self, force=False):
+        with ALL_ENGINES_LOCK:
+            ALL_ENGINES.discard(self)
+        self.usi.quit(force)
 
     def restart(self):
-        self.kill()
+        self.quit(force=True)
         self.start()
+
+
+def interrupt():
+    """指している対局をやめて、すべてのエンジンを止める。"""
+    with ALL_ENGINES_LOCK:
+        INTERRUPTED.set()
+        for e in ALL_ENGINES:
+            try:
+                e.usi.proc.kill()
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -223,11 +197,20 @@ def parse_opening(line):
     return sfen, moves
 
 
+def start_plies(sfen):
+    """開始局面までに指した手数 (sfen の最後の欄 - 1)"""
+    toks = sfen.split()
+    return max(0, int(toks[3]) - 1) if len(toks) >= 4 and toks[3].isdigit() else 0
+
+
 def load_openings(path, shuffle, seed):
     if not path:
         return [(cshogi.STARTING_SFEN, [])]
-    with open(path, encoding="utf-8") as fp:
-        ops = [parse_opening(l) for l in fp if l.strip() and not l.lstrip().startswith("#")]
+    try:
+        with open(path, encoding="utf-8-sig") as fp:
+            ops = [parse_opening(ln) for ln in fp if ln.strip() and not ln.lstrip().startswith("#")]
+    except (OSError, UnicodeDecodeError) as e:
+        raise SystemExit(f"開始局面ファイルを読めません: {e}") from None
     # 合法か確かめる
     good = []
     for sfen, moves in ops:
@@ -247,7 +230,7 @@ def load_openings(path, shuffle, seed):
     if len(good) < len(ops):
         print(f"注意: 開始局面 {len(ops) - len(good)} 個は不正なので除外しました", file=sys.stderr)
     if not good:
-        sys.exit("error: 使える開始局面がありません")
+        raise SystemExit("使える開始局面がありません")
     if shuffle:
         random.Random(seed).shuffle(good)
     return good
@@ -274,11 +257,11 @@ class Clock:
             return s + f" binc {self.inc} winc {self.inc}"
         return s + f" byoyomi {self.byoyomi}"
 
-    def timeout(self, color):
-        """エンジンが応答しなくなったとみなす秒数"""
+    def extra_wait(self, color):
+        """この手に使ってよい秒数 (これに GO_GRACE を足した時間たっても返事がなければ、応答しなくなったとみなす)"""
         if self.nodes:
-            return 3600
-        return (self.rest[color] + self.byoyomi + self.inc + self.margin) / 1000 + 30
+            return 3600 - GO_GRACE
+        return (self.rest[color] + self.byoyomi + self.inc + self.margin) / 1000
 
     def consume(self, color, elapsed):
         """時間を減らす。時間切れなら False"""
@@ -303,116 +286,115 @@ def adjudicate(scores, args):
     if any(s is None for _, s in recent):
         return None
     # 先手から見た評価値に直す
-    sb = [s if c == cshogi.BLACK else -s for c, s in recent]
+    sb = [s if c == BLACK else -s for c, s in recent]
     if all(s >= args.adj_score for s in sb):
-        return cshogi.BLACK
+        return BLACK
     if all(s <= -args.adj_score for s in sb):
-        return cshogi.WHITE
+        return WHITE
     return None
 
 
+class RepetitionChecker:
+    """千日手の判定 : 同一局面 (手番・持ち駒込み) が4回目かと、連続王手か"""
+
+    def __init__(self, board):
+        self.seen = {board.zobrist_hash(): [0]}  # 局面のハッシュ → 出現した手数のリスト
+        self.gave_check = []  # 各手が王手だったか
+
+    def push(self, board):
+        """1手指した後の局面を足す。4回目なら (勝者, 理由)、そうでなければ None"""
+        self.gave_check.append(board.is_check())
+        ply = len(self.gave_check)
+        occ = self.seen.setdefault(board.zobrist_hash(), [])
+        occ.append(ply)
+        if len(occ) < 4:
+            return None
+        # 最初に現れた局面から今までの手のうち、片方の手番の手だけがすべて王手なら連続王手
+        mover = 1 - board.turn  # 最後の手を指した側
+        last, other = (all(self.gave_check[i] for i in range(ply - 1 - k, occ[0] - 1, -2)) for k in (0, 1))
+        if last != other:
+            return (1 - mover if last else mover), "連続王手の千日手"
+        return None, "千日手"
+
+
 def play_game(eng_black, eng_white, opening, args):
-    """1局指す。戻り値: dict(winner=BLACK/WHITE/None, reason=..., moves=[(move, usi, ms, score)], ...)"""
+    """1局指す。戻り値: dict(winner=BLACK/WHITE/None, reason=..., record=[(指し手, usi, ms, 評価値, (USI の評価値, 読み筋))], ...)"""
     sfen, op_moves = opening
     board = cshogi.Board(sfen=sfen)
     for u in op_moves:
         board.push_usi(u)
-    start_sfen_for_engine = f"sfen {sfen}" if sfen != cshogi.STARTING_SFEN else "startpos"
+    position = "startpos" if sfen == cshogi.STARTING_SFEN else f"sfen {sfen}"
+    first = board.sfen().rsplit(" ", 1)[0]  # 指し始めの局面 (同じ棋譜かどうかの判定用)
     usi_moves = list(op_moves)
-    engines = {cshogi.BLACK: eng_black, cshogi.WHITE: eng_white}
+    engines = {BLACK: eng_black, WHITE: eng_white}
     clock = Clock(args)
     record = []
     scores = []  # (手番, 評価値)
-    # 千日手判定用 : 局面のハッシュ → 出現した手数のリスト / 各手が王手だったか
-    seen = {}
-    gave_check = []
-    seen.setdefault(board.zobrist_hash(), []).append(0)
+    repetition = RepetitionChecker(board)
+    plies = start_plies(sfen) + len(op_moves)
 
     for e in (eng_black, eng_white):
-        e.isready()
-        e.send("usinewgame")
+        e.new_game()
 
-    winner, reason = None, None
-    ply = 0
     start_time = datetime.datetime.now()
     while True:
         turn = board.turn
         if board.is_game_over():  # 合法手がない = 詰み
             winner, reason = 1 - turn, "詰み"
             break
-        if len(op_moves) + ply >= args.max_plies:
+        if plies >= args.max_plies:
             winner, reason = None, "最大手数"
             break
         eng = engines[turn]
-        pos = start_sfen_for_engine + (" moves " + " ".join(usi_moves) if usi_moves else "")
         try:
-            bm, score, ms, info = eng.go(pos, clock.go_args(), clock.timeout(turn))
+            bm, score, ms, info = eng.go(position + (" moves " + " ".join(usi_moves) if usi_moves else ""),
+                                         clock.go_args(), clock.extra_wait(turn))
         except EngineError as ex:
-            # Windows では Ctrl+C がエンジンにも届いて、こちらが中断を受け取る前にエンジンが終了することがある。
-            # 少し待って中断かどうかを見分ける (中断なら、この対局は集計しない)
-            if INTERRUPTED.wait(2.0):
+            if INTERRUPTED.is_set():  # 中断なら、この対局は集計しない
                 raise
-            winner, reason = 1 - turn, f"エンジン異常 ({ex})"
+            print(f"\nerror: {ex}", file=sys.stderr)
+            winner, reason = 1 - turn, "エンジン異常 (" + ("応答なし" if isinstance(ex, EngineTimeout) else "終了") + ")"
             try:
                 eng.restart()
             except EngineError:
-                pass  # 次の対局の isready でもう一度エラーになり、その対局も負けになる
+                pass  # 次の対局の isready でもう一度エラーになる
             break
         scores.append((turn, score))
+        m = None
         if not clock.consume(turn, ms):
             winner, reason = 1 - turn, "時間切れ"
-            record.append((None, bm, ms, score, info))
-            break
-        if bm == "resign":
+        elif bm == "resign":
             winner, reason = 1 - turn, "投了"
-            record.append((None, bm, ms, score, info))
-            break
-        if bm == "win":
-            ok = board.is_nyugyoku()
-            winner, reason = (turn, "入玉宣言") if ok else (1 - turn, "入玉宣言の反則")
-            record.append((None, bm, ms, score, info))
-            break
-        m = board.move_from_usi(bm)
-        if not m or not board.is_legal(m):
-            winner, reason = 1 - turn, f"反則手 ({bm})"
-            record.append((None, bm, ms, score, info))
+        elif bm == "win":
+            winner, reason = (turn, "入玉宣言") if board.is_nyugyoku() else (1 - turn, "入玉宣言の反則")
+        else:
+            m = board.move_from_usi(bm)
+            if not m or not board.is_legal(m):
+                m = None
+                winner, reason = 1 - turn, f"反則手 ({bm})"
+        record.append((m, bm, ms, score, info))
+        if m is None:
             break
         board.push(m)
         usi_moves.append(bm)
-        record.append((m, bm, ms, score, info))
-        ply += 1
-        gave_check.append(board.is_check())
-
-        # 千日手 : 同一局面 (手番・持ち駒込み) が4回目
-        h = board.zobrist_hash()
-        occ = seen.setdefault(h, [])
-        occ.append(ply)
-        if len(occ) >= 4:
-            first = occ[0]
-            # first 手目の局面から今までの手のうち、各手番の手がすべて王手なら連続王手
-            moves_in_cycle = range(first, ply)  # gave_check[i] は (i+1) 手目の手
-            mover_of = lambda i: (turn if (ply - 1 - i) % 2 == 0 else 1 - turn)  # noqa: E731
-            checks = {cshogi.BLACK: True, cshogi.WHITE: True}
-            for i in moves_in_cycle:
-                c = mover_of(i)
-                checks[c] = checks[c] and gave_check[i]
-            if checks[cshogi.BLACK] and not checks[cshogi.WHITE]:
-                winner, reason = cshogi.WHITE, "連続王手の千日手"
-            elif checks[cshogi.WHITE] and not checks[cshogi.BLACK]:
-                winner, reason = cshogi.BLACK, "連続王手の千日手"
-            else:
-                winner, reason = None, "千日手"
+        plies += 1
+        if (end := repetition.push(board)) is not None:
+            winner, reason = end
             break
-
-        w = adjudicate(scores, args)
-        if w is not None:
+        if (w := adjudicate(scores, args)) is not None:
             winner, reason = w, "評価値による判定"
             break
 
     for c, e in engines.items():
         e.gameover("draw" if winner is None else ("win" if winner == c else "lose"))
-    return {"winner": winner, "reason": reason, "record": record, "sfen": sfen, "op_moves": op_moves,
-            "plies": len(op_moves) + ply, "start": start_time, "end": datetime.datetime.now()}
+    return {"winner": winner, "reason": reason, "record": record, "sfen": sfen, "op_moves": op_moves, "first": first,
+            "plies": plies, "start": start_time, "end": datetime.datetime.now()}
+
+
+def game_digest(game, e1_color):
+    """同じ棋譜かどうかを比べる値 (エンジン1の先後・指し始めの局面・そこからの指し手)"""
+    text = f"{e1_color} {game['first']} " + " ".join(u for m, u, *_ in game["record"] if m is not None)
+    return hashlib.blake2b(text.encode(), digest_size=12).hexdigest()
 
 
 KIFU_REASON = {"投了": "resign", "詰み": "mate", "時間切れ": "time_loss", "入玉宣言": "declaration",
@@ -421,15 +403,12 @@ KIFU_REASON = {"投了": "resign", "詰み": "mate", "時間切れ": "time_loss"
 
 
 def save_kifu(path, game, names, info):
-    """棋譜を floodgate と同じ形の CSA で書く (同じフォルダの kifu_convert.py の書き方を使う)。"""
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import kifu_convert as kc
-
+    """棋譜を floodgate と同じ形の CSA で書く (kifu_convert.py の CSA と同じ書き方)。"""
     sfen = game["sfen"] if len(game["sfen"].split()) >= 4 else game["sfen"] + " 1"
-    g = kc.KGame(source=path, sfen=sfen)
+    g = kf.KGame(source=str(path), sfen=sfen)
     g.names = list(names)
     fmt = "%Y/%m/%d %H:%M:%S"
-    g.headers = [(kc.CSA_TO_KIF.get(k, "$" + k), v) for k, v in info.items()]
+    g.headers = [(kf.CSA_TO_KIF.get(k, "$" + k), v) for k, v in info.items()]
     g.headers += [("開始日時", game["start"].strftime(fmt)), ("終了日時", game["end"].strftime(fmt))]
     moves = list(game["op_moves"])
     for k in range(len(moves)):
@@ -452,26 +431,14 @@ def save_kifu(path, game, names, info):
     else:  # 評価値による判定・エンジン異常: 中断として書き、理由と勝敗をコメントに残す
         reason = "abort"
         g.end_comments.append(f"{r}: " + ("引き分け" if w is None else f"{'先手' if w == 0 else '後手'}の勝ち"))
-    kc.set_result(g, w if reason != "abort" else None, reason, draw=w is None and reason != "abort")
+    kf.set_result(g, w if reason != "abort" else None, reason, draw=w is None and reason != "abort")
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(kc.game_to_csa(g)) + "\n")
+        f.write("\n".join(kf.game_to_csa(g)) + "\n")
 
 
 # ---------------------------------------------------------------------------
 #  統計
 # ---------------------------------------------------------------------------
-
-def fmt_dur(sec):
-    """秒を h:mm:ss に"""
-    sec = int(max(sec, 0) + 0.5)
-    return f"{sec // 3600}:{sec // 60 % 60:02d}:{sec % 60:02d}"
-
-
-def fmt_clock(sec):
-    """今から sec 秒後の時刻 (日付が変わるなら日付も付ける)"""
-    t = datetime.datetime.now() + datetime.timedelta(seconds=sec)
-    return t.strftime("%H:%M" if t.date() == datetime.date.today() else "%m/%d %H:%M")
-
 
 def estimate_rest(durations, running, n_queued, n_workers, now):
     """残り時間の見込み (秒)。
@@ -483,17 +450,6 @@ def estimate_rest(durations, running, n_queued, n_workers, now):
     rest_run = [max(d - (now - t), 0.0) for t in running]
     work = n_queued * d + sum(rest_run)
     return max(work / max(n_workers, 1), max(rest_run, default=0.0))
-
-
-def json_clean(o):
-    """NaN / Infinity は JSON の規格外なので null にする"""
-    if isinstance(o, float):
-        return o if math.isfinite(o) else None
-    if isinstance(o, dict):
-        return {k: json_clean(v) for k, v in o.items()}
-    if isinstance(o, (list, tuple)):
-        return [json_clean(v) for v in o]
-    return o
 
 
 def score_to_elo(s):
@@ -514,26 +470,19 @@ class Stats:
 
     def __init__(self, sprt):
         self.w = self.d = self.l = 0
-        self.by_color = {cshogi.BLACK: [0, 0, 0], cshogi.WHITE: [0, 0, 0]}  # W D L
+        self.by_color = {BLACK: [0, 0, 0], WHITE: [0, 0, 0]}  # W D L
         self.pairs = {}
         self.reasons = {}
         self.sprt = sprt
-        self.lock = threading.Lock()
 
-    def add(self, pair_id, e1_color, winner, reason):
-        with self.lock:
-            if winner is None:
-                r, self.d = 0.5, self.d + 1
-                self.by_color[e1_color][1] += 1
-            elif winner == e1_color:
-                r, self.w = 1.0, self.w + 1
-                self.by_color[e1_color][0] += 1
-            else:
-                r, self.l = 0.0, self.l + 1
-                self.by_color[e1_color][2] += 1
-            self.pairs.setdefault(pair_id, []).append(r)
-            key = reason.split(" (")[0]
-            self.reasons[key] = self.reasons.get(key, 0) + 1
+    def add(self, pair_id, e1_color, result, reason):
+        """result はエンジン1から見た "win" / "draw" / "lose" """
+        i = ("win", "draw", "lose").index(result)
+        self.w, self.d, self.l = self.w + (i == 0), self.d + (i == 1), self.l + (i == 2)
+        self.by_color[e1_color][i] += 1
+        self.pairs.setdefault(pair_id, []).append((1.0, 0.5, 0.0)[i])
+        key = reason.split(" (")[0]
+        self.reasons[key] = self.reasons.get(key, 0) + 1
 
     @property
     def n(self):
@@ -574,17 +523,350 @@ class Stats:
 
 
 # ---------------------------------------------------------------------------
+#  結果 (集計・表示・保存)
+# ---------------------------------------------------------------------------
 
-def parse_options(lst):
-    out = []
-    for o in lst:
-        if "=" not in o:
-            sys.exit(f"error: オプションは Name=Value の形式で指定してください: {o}")
-        out.append(tuple(o.split("=", 1)))
-    return out
+RESULT_VERSION = 2
+MAX_REPEATS = 20  # 同じ棋譜がこれだけ続いたら止める
+MAX_ERRORS = 3  # 対局を始められないことがこれだけ続いたら止める
+SAVE_SEC = 5.0  # 途中の結果を保存する間隔
+SETTING_NAMES = {"engine1": "エンジン1", "engine2": "エンジン2", "openings": "開始局面ファイル", "shuffle": "開始局面のシャッフル",
+                 "seed": "--seed", "nodes": "--nodes", "time": "--time", "byoyomi": "--byoyomi", "inc": "--inc",
+                 "time_margin": "--time-margin", "max_plies": "--max-plies", "adj_score": "--adj-score",
+                 "adj_moves": "--adj-moves"}
+VERDICT = {"H1": "H1 採択 (エンジン1 が強い)", "H0": "H0 採択 (elo1 ほどの改善はない)"}
 
 
-def main():
+def match_settings(args, specs):
+    """再開のときに前回と比べる、対局の条件。"""
+    openings = None
+    if args.openings:
+        data = Path(args.openings).read_bytes()
+        openings = {"name": Path(args.openings).name, "size": len(data), "hash": hashlib.blake2b(data, digest_size=12).hexdigest()}
+    return {"engine1": specs[0].settings(), "engine2": specs[1].settings(), "openings": openings,
+            "shuffle": not args.no_shuffle, "seed": args.seed,
+            **{k: getattr(args, k) for k in ("nodes", "time", "byoyomi", "inc", "time_margin", "max_plies", "adj_score",
+                                             "adj_moves")}}
+
+
+def changed_settings(old, new):
+    """前回と違う条件の説明 (なければ空)。"""
+    lines = []
+    for k, name in SETTING_NAMES.items():
+        a, b = old.get(k), new[k]
+        if a == b:
+            continue
+        if isinstance(a, dict) and isinstance(b, dict):  # エンジンと開始局面は、違う所だけを表示する
+            for part in b:
+                x, y = a.get(part), b[part]
+                if x != y:
+                    if isinstance(x, list) and isinstance(y, list):
+                        x, y = ([v for v in x if v not in y] or "なし"), ([v for v in y if v not in x] or "なし")
+                    lines.append(f"  {name}: 前回 {x}\n    → 今回 {y}")
+        else:
+            lines.append(f"  {name}: 前回 {a} → 今回 {b}")
+    return "\n".join(lines)
+
+
+class Match:
+    """すべての対局の結果。lock を持って使う (各スレッドが結果を足し、集計し、表示する)。"""
+
+    def __init__(self, args, settings, json_path, names):
+        self.args = args
+        self.settings = settings
+        self.json_path = json_path
+        self.lock = threading.RLock()
+        self.stop = threading.Event()
+        self.total = 2 * ((args.games + 1) // 2)
+        self.stats = Stats(args.sprt_bounds)
+        self.llr_lo = math.log(args.sprt_beta / (1 - args.sprt_alpha))
+        self.llr_hi = math.log((1 - args.sprt_beta) / args.sprt_alpha)
+        self.names = names
+        self.games = {}  # 局番号 → 結果
+        self.digests = set()
+        self.repeats = 0  # 続けて同じ棋譜になった数
+        self.errors = 0  # 続けて対局を始められなかった数
+        self.failed = None  # 続けられなくなった理由
+        # SPRT で打ち切りが決まった時点の判定。打ち切りの後も、そのとき指していた対局は最後まで指して集計するので、
+        # まとめの時点の LLR は判定のときと違う値になることがある (境界の内側に戻って「未決着」に見えるなど)
+        self.sprt_decision = None
+        self.last_save = time.monotonic()
+        # 残り時間の見積もり用
+        self.running = {}  # スレッド番号 → 指している対局を始めた時刻
+        self.n_active = 0  # エンジンを起動して対局しているスレッドの数
+        self.n_queued = 0  # まだ始めていない対局の数
+
+    # --- 再開 -----------------------------------------------------------------
+
+    def load(self, old):
+        """前回の結果 old (JSON) の続きから始める。"""
+        for e in old["games"]:
+            self._add(e)
+        self.names[:] = [n or o for n, o in zip(self.names, (old["engine1"], old["engine2"]))]
+        if old.get("sprt") == self._sprt_setting():
+            self.sprt_decision = old["sprt_decision"]
+
+    def _sprt_setting(self):
+        return [*self.args.sprt_bounds, self.args.sprt_alpha, self.args.sprt_beta] if self.args.sprt_bounds else None
+
+    def _add(self, e):
+        self.games[e["game"]] = e
+        self.digests.add(e["digest"])
+        if not e["repeat"]:
+            self.stats.add(e["pair"], BLACK if e["engine1_color"] == "black" else WHITE, e["result_engine1"], e["reason"])
+
+    # --- 1局ごと --------------------------------------------------------------
+
+    def eta_text(self):
+        """1局ごとの行に付ける残り時間と終了予定時刻。
+        最初に終わるのは短い対局なので、全スレッドが1局ずつ終えるまでは出さない (短く見積もりすぎる)"""
+        durations = [e["sec"] for e in self.games.values()]
+        if len(durations) < min(max(self.n_active, 1), self.total):
+            return ""
+        rest = estimate_rest(durations, list(self.running.values()), 0 if self.stop.is_set() else self.n_queued,
+                             self.n_active, time.monotonic())
+        return f"  | 残り {fmt_dur(rest)} (終了予定 {fmt_clock(rest)})"
+
+    def finish_game(self, entry):
+        """1局の結果を足して、表示し、ときどき保存する。"""
+        self.errors = 0
+        entry["repeat"] = entry["digest"] in self.digests
+        self._add(entry)
+        self.repeats = self.repeats + 1 if entry["repeat"] else 0
+        mark = {"win": "○", "lose": "●", "draw": "－"}[entry["result_engine1"]]
+        side = "先" if entry["engine1_color"] == "black" else "後"
+        line = f"[{len(self.games):>4}/{self.total}] {mark}{side} {entry['reason']:<10} {entry['plies']:>3}手 | "
+        s, elo, err, los, llr = self.stats.summary()
+        line += (f"+{self.stats.w} ={self.stats.d} -{self.stats.l}  {100 * s:5.1f}%  "
+                 f"Elo {elo:+6.1f} ±{err:5.1f}  LOS {100 * los:5.1f}%")
+        if llr is not None:
+            line += f"  LLR {llr:+.2f} [{self.llr_lo:.2f},{self.llr_hi:.2f}]"
+        if entry["repeat"]:
+            line += "  (前と同じ棋譜なので数えません)"
+        if llr is not None and not self.llr_lo < llr < self.llr_hi:
+            if self.sprt_decision is None:
+                self.sprt_decision = {"verdict": "H1" if llr >= self.llr_hi else "H0", "games": self.stats.n, "llr": llr,
+                                      "w": self.stats.w, "d": self.stats.d, "l": self.stats.l}
+                line += "  → SPRT 決着 (進行中の対局が終わったら停止)"
+            self.stop.set()
+        if self.repeats >= MAX_REPEATS and not self.stop.is_set():
+            self.failed = (f"前と同じ棋譜が {self.repeats} 局続いたので止めます。--openings の開始局面を増やしてください "
+                           "(--nodes で Threads=1 なら、同じ開始局面からはいつも同じ対局になります)")
+            self.stop.set()
+        if len(self.games) < self.total:
+            line += self.eta_text()
+        print(line, flush=True)
+        if time.monotonic() - self.last_save >= SAVE_SEC:
+            self.save(final=False)
+
+    def game_error(self, text):
+        """対局を始められなかった。続くようなら止める。"""
+        self.errors += 1
+        print(text, file=sys.stderr)
+        if self.errors >= MAX_ERRORS and not self.stop.is_set():
+            self.failed = f"対局を始められないことが {self.errors} 回続いたので止めます (上のエラーを確認してください)"
+            self.stop.set()
+
+    # --- 保存とまとめ ---------------------------------------------------------
+
+    def to_json(self):
+        st = self.stats
+        s, elo, err, los, llr = st.summary() or (None,) * 5
+        return json_clean({
+            "version": RESULT_VERSION, "engine1": self.names[0], "engine2": self.names[1], "w": st.w, "d": st.d, "l": st.l,
+            "score": s, "elo": elo, "elo_err95": err, "los": los, "llr": llr,
+            "by_color": {"black": st.by_color[BLACK], "white": st.by_color[WHITE]}, "reasons": st.reasons,
+            "repeated_games": len(self.games) - st.n, "sprt": self._sprt_setting(), "sprt_decision": self.sprt_decision,
+            "games": [self.games[k] for k in sorted(self.games)], "settings": self.settings,
+            "args": {k: v for k, v in vars(self.args).items() if k != "sprt_bounds"}})
+
+    def save(self, final):
+        """結果を保存する。対局の途中 (final でない) なら、失敗しても続ける。"""
+        if self.json_path is None:
+            return True
+        self.last_save = time.monotonic()
+        try:
+            save_json(self.json_path, self.to_json())
+            return True
+        except OSError as e:
+            print(f"{'error' if final else 'warning'}: 結果を保存できません ({self.json_path}): {e}", file=sys.stderr)
+            return False
+
+    def print_summary(self, seconds):
+        st, sprt = self.stats, self.args.sprt_bounds
+        print("\n" + "=" * 70)
+        print(f"{self.names[0]}  vs  {self.names[1]}   ({st.n} 局" + (f", {fmt_dur(seconds)})" if seconds is not None else ")"))
+        sm = st.summary()
+        if sm is None:
+            print("終わった対局がありません")
+            return
+        s, elo, err, los, llr = sm
+        print(f"  {self.names[0]} から見て: +{st.w} ={st.d} -{st.l}   勝率 {100 * s:.1f}%")
+        print(f"  Elo {elo:+.1f} ±{err:.1f} (95%)   LOS {100 * los:.1f}%")
+        for c, label in ((BLACK, "先手"), (WHITE, "後手")):
+            w, d, lose = st.by_color[c]
+            print(f"  {label}番のとき: +{w} ={d} -{lose}")
+        print("  終局理由: " + ", ".join(f"{k} {v}" for k, v in sorted(st.reasons.items(), key=lambda kv: -kv[1])))
+        if (n := len(self.games) - st.n):
+            print(f"  同じ棋譜になった {n} 局は数えていません")
+        bounds = f"[{self.llr_lo:.2f}, {self.llr_hi:.2f}]"
+        if self.sprt_decision:
+            dcs = self.sprt_decision
+            print(f"  SPRT elo0={sprt[0]:g} elo1={sprt[1]:g}: {dcs['games']} 局目で {VERDICT[dcs['verdict']]}"
+                  f"  (その時点 +{dcs['w']} ={dcs['d']} -{dcs['l']}, LLR {dcs['llr']:+.2f} {bounds})")
+            if llr is not None and st.n > dcs["games"]:
+                print(f"    参考: 決着後に終わった {st.n - dcs['games']} 局を含めた LLR {llr:+.2f} "
+                      "(判定は上の時点のものが正しい)")
+        elif llr is not None:
+            print(f"  SPRT elo0={sprt[0]:g} elo1={sprt[1]:g}: LLR {llr:+.2f} {bounds} → 未決着")
+
+
+def open_results(args, settings, names):
+    """結果のファイルと棋譜のフォルダを確かめ、前回の続きがあれば読み込む。"""
+    kifu_dir = Path(args.kifu_dir) if args.kifu_dir else None
+    json_path = Path(args.json) if args.json else kifu_dir / "match.json" if kifu_dir else None
+    match = Match(args, settings, json_path, names)
+    old = None
+    if json_path is not None and json_path.exists():
+        try:
+            old = json.loads(json_path.read_text(encoding="utf-8"))
+            numbers = [int(e["game"]) for e in old["games"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            raise SystemExit(f"{json_path} は対局の結果のファイルではないようです。別の名前を指定してください") from None
+        if args.restart:
+            if kifu_dir:  # 前の対局が書いた棋譜だけを消す
+                for gid in numbers:
+                    (kifu_dir / kifu_name(gid)).unlink(missing_ok=True)
+            old = None
+        elif old.get("version") != RESULT_VERSION:
+            raise SystemExit(f"{json_path} は前の版の結果なので、続きからは始められません。別の名前を指定してください "
+                             "(前の結果と棋譜を消してよければ --restart)")
+        else:
+            if lines := changed_settings(old["settings"], settings):
+                raise SystemExit(f"前回 ({json_path}) と条件が違うので止めます (違う条件の対局が混ざらないように)。\n{lines}\n"
+                                 "前回と同じ条件にするか、別の --json / --kifu-dir を指定してください (前の結果と棋譜を消してよければ --restart)")
+            match.load(old)
+    if kifu_dir is not None:
+        kifu_dir.mkdir(parents=True, exist_ok=True)
+        if old is None and any(kifu_dir.glob("game*.csa")):
+            raise SystemExit(f"{kifu_dir} には別の対局の棋譜があります。上書きしないように止めます。別のフォルダを指定してください")
+    if not match.save(final=True):  # 書けない場所なら、対局を始める前に止める
+        raise SystemExit("--json に書ける場所を指定してください")
+    return match
+
+
+# ---------------------------------------------------------------------------
+#  対局のスレッド
+# ---------------------------------------------------------------------------
+
+def kifu_name(gid):
+    return f"game{gid:05d}.csa"
+
+
+def worker(wid, match, specs, jobs):
+    """エンジンを2つ起動して、残っている対局を順に指す。"""
+    engines = []
+    try:
+        for spec in specs:
+            engines.append(Engine(spec))
+            engines[-1].isready()  # 評価関数がないなどは、対局を始める前に分かるように
+    except EngineError as ex:
+        for e in engines:
+            e.quit(force=True)
+        if not INTERRUPTED.is_set():
+            # このスレッドの分の対局は、ほかのスレッドが指す (全スレッドが失敗したら、対局なしで終わる)
+            with match.lock:
+                print(f"\nerror: エンジンを準備できません: {ex}", file=sys.stderr)
+        return
+    e1, e2 = engines
+    with match.lock:
+        names = match.names
+        names[:] = [n or e.name for n, e in zip(names, engines)]
+        if names[0] == names[1]:
+            names[:] = [names[0] + " (1)", names[1] + " (2)"]
+        e1.name, e2.name = names
+        match.n_active += 1
+    try:
+        while not match.stop.is_set() and not INTERRUPTED.is_set():
+            try:
+                gid, pid, op, e1_color = jobs.get_nowait()
+            except queue.Empty:
+                break
+            t0 = time.monotonic()
+            with match.lock:
+                match.running[wid] = t0
+                match.n_queued = jobs.qsize()
+            black, white = (e1, e2) if e1_color == BLACK else (e2, e1)
+            try:
+                g = play_game(black, white, op, match.args)
+            except Exception as ex:  # isready の失敗や想定外の例外。この対局だけ飛ばして続ける
+                with match.lock:
+                    match.running.pop(wid, None)
+                    if INTERRUPTED.is_set():
+                        break
+                    match.game_error(f"error: 対局 {gid} を指せなかったので飛ばします: {ex}")
+                    if not isinstance(ex, EngineError):
+                        traceback.print_exc()
+                for e in engines:
+                    try:
+                        e.restart()
+                    except EngineError:
+                        pass
+                continue
+            if INTERRUPTED.is_set():
+                break  # 中断した時点で指していた対局は集計しない
+            entry = {"game": gid, "pair": pid, "engine1_color": "black" if e1_color == BLACK else "white",
+                     "result_engine1": "draw" if g["winner"] is None else ("win" if g["winner"] == e1_color else "lose"),
+                     "reason": g["reason"], "plies": g["plies"], "sec": round(time.monotonic() - t0, 3),
+                     "digest": game_digest(g, e1_color)}
+            if match.args.kifu_dir:
+                path = Path(match.args.kifu_dir) / kifu_name(gid)
+                try:
+                    save_kifu(path, g, [black.name, white.name], {"EVENT": "selfplay_match", "OPENING": f"pair{pid}"})
+                    entry["kifu"] = str(path)
+                except Exception as ex:
+                    with match.lock:
+                        print(f"warning: 棋譜を保存できませんでした ({path}): {ex!r}", file=sys.stderr)
+            with match.lock:
+                match.running.pop(wid, None)
+                match.finish_game(entry)
+    finally:
+        with match.lock:
+            match.n_active -= 1
+        for e in engines:
+            e.quit(force=INTERRUPTED.is_set())
+
+
+def run_workers(match, specs, jobs):
+    """全部のスレッドが終わるまで待つ。Ctrl+C なら、指している対局を捨てて止まる。"""
+    threads = [threading.Thread(target=worker, args=(i, match, specs, jobs), daemon=True) for i in range(match.args.concurrency)]
+    with CtrlC() as ctrl_c:
+        for t in threads:
+            t.start()
+        while any(t.is_alive() for t in threads) and ctrl_c.count < 2:
+            if ctrl_c.count and not INTERRUPTED.is_set():
+                print("\n中断します (指している対局は集計しません) ...", flush=True)
+                match.stop.set()
+                interrupt()
+            for t in threads:
+                t.join(timeout=0.1)
+                if ctrl_c.count and not INTERRUPTED.is_set():
+                    break
+
+
+# ---------------------------------------------------------------------------
+
+def parse_sprt(text):
+    try:
+        lo, hi = (float(x) for x in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'elo0,elo1' の形で指定してください (例 0,10): {text!r}") from None
+    if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+        raise argparse.ArgumentTypeError(f"elo0 は elo1 より小さくしてください (例 0,10): {text!r}")
+    return lo, hi
+
+
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine1", required=True, help="エンジン1 (成績はこちらから見た値)")
     ap.add_argument("--engine2", required=True, help="エンジン2 (比較の基準)")
@@ -595,7 +877,8 @@ def main():
     ap.add_argument("--option2", action="append", default=[], help="エンジン2だけに setoption")
     ap.add_argument("--cwd1", help="エンジン1を起動するフォルダ (既定: エンジンのあるフォルダ)")
     ap.add_argument("--cwd2", help="エンジン2を起動するフォルダ")
-    ap.add_argument("--openings", help="開始局面ファイル (1行1局面。'startpos moves ...' か 'sfen ... moves ...')")
+    ap.add_argument("--openings", help="開始局面ファイル (1行1局面。'startpos moves ...' か 'sfen ... moves ...')。"
+                                       "ペアの数 (--games の半分) より多くの局面を用意する")
     ap.add_argument("--no-shuffle", action="store_true", help="開始局面をファイルの順に使う")
     ap.add_argument("--games", type=int, default=100, help="対局数 (2局で1ペア。奇数なら切り上げ)")
     ap.add_argument("--concurrency", type=int, default=1, help="同時に指す対局数")
@@ -608,224 +891,79 @@ def main():
     ap.add_argument("--adj-score", type=int, default=0,
                     help="両エンジンの評価値がこれ以上の大差で一致したら勝ちと判定 (0 なら無効。例 3000)")
     ap.add_argument("--adj-moves", type=int, default=4, help="--adj-score の判定に使う連続手数 (各エンジン)")
-    ap.add_argument("--sprt", help="SPRT の仮説 'elo0,elo1' (例 '0,10')。どちらかが採択されたら打ち切る")
+    ap.add_argument("--sprt", dest="sprt_bounds", type=parse_sprt, metavar="ELO0,ELO1",
+                    help="SPRT の仮説 'elo0,elo1' (例 '0,10')。どちらかが採択されたら打ち切る")
     ap.add_argument("--sprt-alpha", type=float, default=0.05)
     ap.add_argument("--sprt-beta", type=float, default=0.05)
     ap.add_argument("--kifu-dir", help="棋譜 (CSA) を保存するフォルダ")
-    ap.add_argument("--json", help="結果を保存する JSON ファイル")
+    ap.add_argument("--json", help="結果を保存する JSON ファイル (既定: --kifu-dir があれば、その中の match.json)。"
+                                   "途中で止めても、同じコマンドで続きから指せる")
+    ap.add_argument("--restart", action="store_true", help="前の結果とその棋譜を消して、最初からやり直す")
     ap.add_argument("--seed", type=int, default=0, help="開始局面のシャッフルの乱数シード")
-    args = ap.parse_args()
+    return ap
 
+
+def main(argv=None):
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.WARNING, format="%(message)s")
+    if cshogi is None:
+        raise SystemExit("cshogi がありません。 pip install cshogi でインストールしてください。")
     if not args.nodes and not args.time and not args.byoyomi and not args.inc:
-        sys.exit("error: --nodes か、--time / --byoyomi / --inc のどれかを指定してください")
+        ap.error("--nodes か、--time / --byoyomi / --inc のどれかを指定してください")
     if args.inc and args.byoyomi:
-        sys.exit("error: --inc と --byoyomi は同時に指定できません")
-    sprt = None
-    if args.sprt:
-        sprt = tuple(float(x) for x in args.sprt.split(","))
-    llr_lo = math.log(args.sprt_beta / (1 - args.sprt_alpha))
-    llr_hi = math.log((1 - args.sprt_beta) / args.sprt_alpha)
+        ap.error("--inc と --byoyomi は同時に指定できません")
+    if min(args.nodes, args.time, args.byoyomi, args.inc, args.time_margin) < 0:
+        ap.error("--nodes・--time・--byoyomi・--inc・--time-margin は 0 以上を指定してください")
+    if min(args.games, args.concurrency, args.max_plies, args.adj_moves) < 1:
+        ap.error("--games・--concurrency・--max-plies・--adj-moves は 1 以上を指定してください")
+    if not (0 < args.sprt_alpha < 0.5 and 0 < args.sprt_beta < 0.5):
+        ap.error("--sprt-alpha と --sprt-beta は 0 より大きく 0.5 より小さい値を指定してください")
+    INTERRUPTED.clear()
 
     openings = load_openings(args.openings, not args.no_shuffle, args.seed)
-    n_pairs = (args.games + 1) // 2
+    specs = [EngineSpec(args.engine1, [*args.option, *args.option1], args.cwd1, args.name1),
+             EngineSpec(args.engine2, [*args.option, *args.option2], args.cwd2, args.name2)]
+    for spec in specs:
+        spec.prepare(args.max_plies)
+    match = open_results(args, match_settings(args, specs), [args.name1, args.name2])
+
+    n_pairs = match.total // 2
     jobs = queue.Queue()
-    for p in range(n_pairs):
-        op = openings[p % len(openings)]
-        jobs.put((2 * p, p, op, cshogi.BLACK))
-        jobs.put((2 * p + 1, p, op, cshogi.WHITE))
-    total = 2 * n_pairs
+    for p in range(n_pairs):  # ペアの1局目はエンジン1が先手、2局目は後手
+        for i, color in enumerate((BLACK, WHITE)):
+            if 2 * p + i not in match.games:
+                jobs.put((2 * p + i, p, openings[p % len(openings)], color))
+    if match.sprt_decision or jobs.empty():
+        match.print_summary(None)
+        print(f"この対局は終わっています ({match.json_path})。"
+              + ("" if match.sprt_decision else "続きを指すなら --games を増やしてください。") + "最初からやり直すなら --restart")
+        return 0
     if n_pairs > len(openings):
-        print(f"注意: 開始局面 {len(openings)} 個に対してペアが {n_pairs} 組なので、開始局面を使い回します",
-              file=sys.stderr)
-    if args.kifu_dir:
-        os.makedirs(args.kifu_dir, exist_ok=True)
-
-    opt_all = parse_options(args.option)
-    opt1 = opt_all + parse_options(args.option1)
-    opt2 = opt_all + parse_options(args.option2)
-
-    stats = Stats(sprt)
-    games_log = []
-    stop = threading.Event()
-    # SPRT で打ち切りが決まった時点の判定。打ち切りの後も、そのとき指していた対局は最後まで指して集計するので、
-    # まとめの時点の LLR は判定のときと違う値になることがある (境界の内側に戻って「未決着」に見えるなど)
-    sprt_decision = {}
-    print_lock = threading.Lock()
-    done = [0]
-    names = [args.name1, args.name2]
-    t_start = time.time()
-    # 残り時間の見積もり用 (print_lock の中で読み書きする)
-    durations = []  # 終わった対局にかかった時間 (秒)
-    running = {}    # スレッド番号 → 指している対局を始めた時刻
-    n_active = [0]  # エンジンを起動して対局しているスレッドの数
-
-    def eta_text():
-        """1局ごとの行に付ける残り時間と終了予定時刻 (print_lock の中で呼ぶ)。
-        最初に終わるのは短い対局なので、全スレッドが1局ずつ終えるまでは出さない (短く見積もりすぎる)"""
-        if len(durations) < min(max(n_active[0], 1), total):
-            return ""
-        n_queued = 0 if stop.is_set() else jobs.qsize()
-        rest = estimate_rest(durations, list(running.values()), n_queued, n_active[0], time.monotonic())
-        return f"  | 残り {fmt_dur(rest)} (終了予定 {fmt_clock(rest)})"
-
-    def worker(wid):
-        e1 = None
-        try:
-            e1 = Engine(args.engine1, opt1, args.cwd1, args.name1)
-            e2 = Engine(args.engine2, opt2, args.cwd2, args.name2)
-        except EngineError as ex:
-            if e1 is not None:
-                e1.quit()
-            if not INTERRUPTED.is_set():
-                # このスレッドの分の対局は、ほかのスレッドが指す (全スレッドが失敗したら、対局なしで終わる)
-                with print_lock:
-                    print(f"\nerror: エンジンを起動できません: {ex}", file=sys.stderr)
-            return
-        with print_lock:
-            if names[0] is None:
-                names[0] = e1.name
-            if names[1] is None:
-                names[1] = e2.name
-            if names[0] == names[1]:
-                names[0], names[1] = names[0] + " (1)", names[1] + " (2)"
-            n_active[0] += 1
-        e1.name, e2.name = names[0], names[1]
-        try:
-            while not stop.is_set():
-                try:
-                    gid, pid, op, slot = jobs.get_nowait()
-                except queue.Empty:
-                    break
-                e1_color = slot  # ペアの1局目はエンジン1が先手、2局目は後手
-                black, white = (e1, e2) if e1_color == cshogi.BLACK else (e2, e1)
-                t_game = time.monotonic()
-                with print_lock:
-                    running[wid] = t_game
-                try:
-                    g = play_game(black, white, op, args)
-                except Exception as ex:  # isready の失敗や想定外の例外。この対局だけ飛ばして続ける
-                    with print_lock:
-                        running.pop(wid, None)
-                    if INTERRUPTED.wait(2.0):  # 中断でエンジンが止まった (上の play_game と同じ)
-                        break
-                    with print_lock:
-                        print(f"error: 対局 {gid} でエラーが起きたので、この対局は集計せずに飛ばします: {ex!r}",
-                              file=sys.stderr)
-                        if not isinstance(ex, EngineError):
-                            traceback.print_exc()
-                    for e in (e1, e2):
-                        try:
-                            e.restart()
-                        except Exception:
-                            pass
-                    continue
-                with print_lock:
-                    running.pop(wid, None)
-                if INTERRUPTED.is_set():
-                    break  # 中断した時点で指していた対局は集計しない
-                dur = time.monotonic() - t_game
-                stats.add(pid, e1_color, g["winner"], g["reason"])
-                res = "draw" if g["winner"] is None else ("win" if g["winner"] == e1_color else "lose")
-                entry = {"game": gid, "pair": pid, "engine1_color": "black" if e1_color == cshogi.BLACK else "white",
-                         "result_engine1": res, "reason": g["reason"], "plies": g["plies"]}
-                if args.kifu_dir:
-                    path = os.path.join(args.kifu_dir, f"game{gid:05d}.csa")
-                    try:
-                        save_kifu(path, g, [black.name, white.name],
-                                  {"EVENT": "selfplay_match", "OPENING": f"pair{pid}"})
-                        entry["kifu"] = path
-                    except Exception as ex:
-                        with print_lock:
-                            print(f"warning: 棋譜を保存できませんでした ({path}): {ex!r}", file=sys.stderr)
-                with print_lock:
-                    games_log.append(entry)
-                    done[0] += 1
-                    durations.append(dur)
-                    sm = stats.summary()
-                    s, elo, err, los, llr = sm
-                    mark = {"win": "○", "lose": "●", "draw": "－"}[res]
-                    side = "先" if e1_color == cshogi.BLACK else "後"
-                    line = (f"[{done[0]:>4}/{total}] {mark}{side} {g['reason']:<10} {g['plies']:>3}手 | "
-                            f"+{stats.w} ={stats.d} -{stats.l}  {100 * s:5.1f}%  "
-                            f"Elo {elo:+6.1f} ±{err:5.1f}  LOS {100 * los:5.1f}%")
-                    if llr is not None:
-                        line += f"  LLR {llr:+.2f} [{llr_lo:.2f},{llr_hi:.2f}]"
-                    if llr is not None and (llr <= llr_lo or llr >= llr_hi):
-                        if not sprt_decision:
-                            sprt_decision.update(
-                                verdict="H1" if llr >= llr_hi else "H0", games=done[0], llr=llr,
-                                w=stats.w, d=stats.d, l=stats.l)
-                            line += "  → SPRT 決着 (進行中の対局が終わったら停止)"
-                        stop.set()
-                    if done[0] < total:
-                        line += eta_text()
-                    print(line, flush=True)
-        finally:
-            with print_lock:
-                n_active[0] -= 1
-            for e in (e1, e2):
-                e.quit()
-
-    print(f"対局: {total} 局 ({n_pairs} ペア), 同時 {args.concurrency} 局, "
+        print(f"注意: 開始局面 {len(openings)} 個に対してペアが {n_pairs} 組なので、開始局面を使い回します。"
+              + ("ノード数固定で Threads=1 なら、同じ開始局面からはいつも同じ対局になります (2 局目からは数えません)"
+                 if args.nodes else ""), file=sys.stderr)
+    if match.games:
+        print(f"再開: {match.json_path} の {len(match.games)} 局の続きから指します")
+    print(f"対局: {match.total} 局 ({n_pairs} ペア), 同時 {args.concurrency} 局, "
           + (f"{args.nodes} ノード/手" if args.nodes else
-             f"持ち時間 {args.time}ms + " + (f"加算 {args.inc}ms" if args.inc else f"秒読み {args.byoyomi}ms")))
-    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(max(1, args.concurrency))]
-    for t in threads:
-        t.start()
-    try:
-        while any(t.is_alive() for t in threads):
-            for t in threads:
-                t.join(timeout=0.2)
-    except KeyboardInterrupt:
-        print("\n中断します (対局中のゲームは集計されません) ...")
-        stop.set()
-        with ALL_ENGINES_LOCK:
-            INTERRUPTED.set()
-            for e in ALL_ENGINES:
-                e.kill()
-        try:  # 各スレッドが (中断した対局を集計せずに) 終わるのを待ってから、まとめを出す
-            for t in threads:
-                t.join(timeout=10)
-        except KeyboardInterrupt:
-            pass
+             f"持ち時間 {args.time}ms + " + (f"加算 {args.inc}ms" if args.inc else f"秒読み {args.byoyomi}ms")), flush=True)
+    t0 = time.monotonic()
+    run_workers(match, specs, jobs)
 
-    # --- まとめ ---
-    names = [n or os.path.basename(p) for n, p in zip(names, (args.engine1, args.engine2))]  # 起動できなかったとき
-    sm = stats.summary()
-    print("\n" + "=" * 70)
-    print(f"{names[0]}  vs  {names[1]}   ({stats.n} 局, {fmt_dur(time.time() - t_start)})")
-    if sm is None:
-        print("終わった対局がありません")
-        return
-    s, elo, err, los, llr = sm
-    print(f"  {names[0]} から見て: +{stats.w} ={stats.d} -{stats.l}   勝率 {100 * s:.1f}%")
-    print(f"  Elo {elo:+.1f} ±{err:.1f} (95%)   LOS {100 * los:.1f}%")
-    for c, label in ((cshogi.BLACK, "先手"), (cshogi.WHITE, "後手")):
-        w, d, l = stats.by_color[c]
-        print(f"  {label}番のとき: +{w} ={d} -{l}")
-    print("  終局理由: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.reasons.items(), key=lambda kv: -kv[1])))
-    label = {"H1": "H1 採択 (エンジン1 が強い)", "H0": "H0 採択 (elo1 ほどの改善はない)"}
-    if sprt_decision:
-        dcs = sprt_decision
-        print(f"  SPRT elo0={sprt[0]:g} elo1={sprt[1]:g}: {dcs['games']} 局目で {label[dcs['verdict']]}"
-              f"  (その時点 +{dcs['w']} ={dcs['d']} -{dcs['l']}, LLR {dcs['llr']:+.2f} [{llr_lo:.2f}, {llr_hi:.2f}])")
-        if llr is not None and stats.n > dcs["games"]:
-            print(f"    参考: 決着後に終わった {stats.n - dcs['games']} 局を含めた LLR {llr:+.2f} "
-                  "(判定は上の時点のものが正しい)")
-    elif llr is not None:
-        verdict = (label["H1"] if llr >= llr_hi else label["H0"] if llr <= llr_lo else "未決着")
-        print(f"  SPRT elo0={sprt[0]:g} elo1={sprt[1]:g}: LLR {llr:+.2f} [{llr_lo:.2f}, {llr_hi:.2f}] → {verdict}")
-    if args.json:
-        out = {"engine1": names[0], "engine2": names[1], "w": stats.w, "d": stats.d, "l": stats.l,
-               "score": s, "elo": elo, "elo_err95": err, "los": los, "llr": llr,
-               "by_color": {"black": stats.by_color[cshogi.BLACK], "white": stats.by_color[cshogi.WHITE]},
-               "reasons": stats.reasons, "sprt_decision": sprt_decision or None,
-               "games": sorted(games_log, key=lambda e: e["game"]),
-               "args": vars(args)}
-        with open(args.json, "w", encoding="utf-8") as fp:
-            json.dump(json_clean(out), fp, ensure_ascii=False, indent=2, allow_nan=False)
-        print(f"  保存しました: {args.json}")
+    with match.lock:
+        match.stop.set()
+        saved = match.save(final=True)
+        match.names[:] = [n or spec.path.name for n, spec in zip(match.names, specs)]  # 起動できなかったとき
+        match.print_summary(time.monotonic() - t0)
+    if match.json_path is not None and saved:
+        print(f"  保存しました: {match.json_path}")
+        if 0 < len(match.games) < match.total and not match.sprt_decision and not match.failed:
+            print("  同じコマンドをもう一度実行すると、続きから指します")
+    if match.failed:
+        print(f"error: {match.failed}", file=sys.stderr)
+    return 1 if match.failed or not saved or not match.games else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

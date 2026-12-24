@@ -50,7 +50,7 @@ yo_selfplay_psv.py の --output も同じ) の対局を、上の 2〜6 と同じ
   候補に入れる (値はそのまま。--score-rescale の倍率は掛けない。1 局の評価値がすべて 0 なら使わない)。
 - --play-* は指定せず、思考量は --analysis-* で指定する (--analysis-passes は 1 以上)。
   --output-branch の --branch-max-score は、対局時の評価値の代わりに本筋の 1 回目の解析の評価値で判定する。
-- 再開: 1 局ごとに「出力.input-progress.json」に、終わった対局と各出力ファイル (--output / --output-branch /
+- 再開: 下の「中断と再開」と同じ仕組みで、1 局ごとに「出力.input-progress.json」に、終わった対局と各出力ファイル (--output / --output-branch /
   --output-better / --pack-out / --kifu-out) の大きさを保存する。同じコマンドでもう一度実行すると、出力ファイルを
   その大きさまで切り詰めて (途中まで書いた対局を消して) から、終わっていない対局だけを解析する。
   入力ファイル (名前と大きさ) が前回と違えば止める。探索木の局面 (tree.w*.psv) はエンジンが直接書くので
@@ -59,6 +59,16 @@ yo_selfplay_psv.py の --output も同じ) の対局を、上の 2〜6 と同じ
   (追記してよければ --input-append)。--games N でこの実行で解析する対局数を区切れる。
 - workers の対局は終わった順に書くので、出力の対局の順は入力と同じとは限らない (--kifu-out の "game" は入力の中の
   対局番号 (0 から))。
+
+中断と再開 (--input-psv を使わないとき)
+--------------------------------------
+Ctrl+C を 1 回押すと、進行中の対局を書き終えてから止まる。もう一度押すと、進行中の対局を捨ててすぐに止まる。
+同じコマンドでもう一度実行すると、出力ファイルの続きに追記する (--games は、その実行で指す局数)。
+- 1 局を書き終えるたびに、「出力.selfplay-progress.json」に各出力ファイルの大きさを保存する。強制終了や停電で
+  書きかけの 1 局が残ったら、次に起動したときに、すべての出力ファイルを最後に書き終えた対局までそろって戻す。
+- 出力ファイルを psv_check.py --fix で直したものと差し替えたときなど、記録と中身が合わないときは、記録を使わずに
+  今のファイルの続きに追記する。
+- 出力ファイルに違う形式のファイルを指定したら、触る前に止める。
 
 出力形式 (tatara の ``crates/shogi-format`` の PackedSfenValue と同じ並び)
     bytes  0-31  PackedSfen (やねうら王の sfen_pack 互換)
@@ -97,11 +107,12 @@ usinewgame は何もしないので、その場合は置換表も探索の履歴
                    SearchTreeSampleWeight=Balanced  勝率 p = sigmoid(静的評価値 / SearchTreeSampleBalanceScale)
                                                  として p(1-p) に比例して選ぶ (互角に近い局面ほど選ばれやすい)
                    SearchTreeSampleRoot=BestMove その探索で bestmove にした root の手の先の局面だけから選ぶ
+                   SearchTreeSampleSeed=N        選ぶ乱数の種。1 以上なら、同じ探索で同じ局面を選ぶ (0 = 時刻から作る)
                  例: --analysis-depth 8 --option SearchTreeSampleMode=DepthLeaf --option SearchTreeSampleRate=1
                  なら、解析の探索 1 回につき 8 手先の局面を 1 つ書き出す
     --tree-sample-searches: どの探索で集めるか。analysis = 解析の探索 (本筋の解析・枝分かれ局面の解析・
       --output-better の子局面の解析。どれも --analysis-* の思考量) だけ、all = 対局・序盤の MultiPV を含むすべて。
-      既定の auto は、DepthLeaf なら analysis、Random なら all (以前と同じ)。対局の探索の間は
+      既定の auto は、DepthLeaf なら analysis、Random なら all。対局の探索の間は
       SearchTreeSampleRate を 0 にして止める (止めたり戻したりするのは切り替わるときだけ)。
     --tree-sample-{rate,per-search,root}-{main,branch,better}: 本筋の解析・枝分かれ局面の解析・--output-better の
       子局面の解析のそれぞれで、SearchTreeSampleRate (0〜1)・SearchTreeSamplePerSearch (0 以上)・
@@ -110,17 +121,16 @@ usinewgame は何もしないので、その場合は置換表も探索の履歴
       例: --tree-sample-rate-main 0.5 --tree-sample-per-search-better 3 --tree-sample-root-better BestMove なら、
       本筋は半分の探索だけから 1 局面ずつ、better は毎回 3 局面まで、指さなかった良い手の先を双方が最善で進めた局面から選ぶ
 
-必要なもの: Python 3.15 (3.10 以降なら動く)。cshogi (``pip install cshogi``) が入っていれば盤面処理に自動で使う
-(合法手・千日手・PackedSfen の処理が約 50 倍速い)。入っていなければ標準ライブラリだけの純 Python 実装で動く。
-PyPI の cshogi は AVX2 前提でビルドされているので、AVX2 のない CPU (Sandy Bridge など) では
-cshogi パッチの setup.py (CSHOGI_MARCH=native が既定) でソースからビルドしたものを使う。
+必要なもの: Python 3.15 (3.10 以降なら動く)、numpy、同じフォルダの psvlib。
+cshogi (``pip install cshogi``) が入っていれば盤面処理に自動で使う (合法手・千日手・PackedSfen の処理が約 50 倍速い)。
+入っていなければ純 Python 実装で動く。PyPI の cshogi は AVX2 前提でビルドされているので、AVX2 のない CPU
+(Sandy Bridge など) では cshogi パッチの setup.py (CSHOGI_MARCH=native が既定) でソースからビルドしたものを使う。
 """
 
 from __future__ import annotations
 
 import argparse
 import collections
-import glob
 import itertools
 import json
 import logging
@@ -128,524 +138,35 @@ import math
 import os
 import random
 import struct
-import subprocess
 import sys
 import threading
 import time
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Literal
+from typing import IO, Iterable, Literal
 
-try:  # 入っていれば盤面処理に使う (なくても動く)
-    import cshogi
-    import numpy as np
-except ImportError:
-    cshogi = None
+import numpy as np
+
+from psvlib import psv_common as common
+from psvlib.psv_common import VALUE_MATE, VALUE_MATE_IN_MAX_PLY
+from psvlib.shogi_board import (BLACK, KING, PAWN, ROOK, START_SFEN, WHITE, Board, board_hcp, cshogi, cshogi_legal_usi,
+                                make_board, move16_to_cshogi, usi_to_sq)
+from psvlib.usi_engine import (SAMPLE_FILE_OPT, SAMPLE_KIND_OPTS, SAMPLE_KINDS, SAMPLE_LEAF_OPTS, SAMPLE_MODE_OPT,
+                               SAMPLE_PER_SEARCH_OPT, SAMPLE_RATE_OPT, SAMPLE_RECORD, SAMPLE_ROOT_OPT, EngineError,
+                               EngineTimeout, Score, UsiEngine, check_engine, check_sample_values, engine_options,
+                               go_args, is_superior, is_unconfirmed_mate, mate_sign, parse_options, parse_rescale,
+                               repair_sample_tail, sample_result, score_value, set_priority, winrate_mean)
 
 log = logging.getLogger("yo_selfplay_psv")
-
-# やねうら王の定数 (source/types.h, source/config.h, source/evaluate.h)
-VALUE_MATE = 32000
-MAX_PLY = 246
-VALUE_MATE_IN_MAX_PLY = VALUE_MATE - MAX_PLY
-# 優等局面 / 劣等局面 (千日手の手順で持ち駒が増える・減る局面) に入る読み筋の評価値 (VALUE_SUPERIOR)。
-# やねうら王はこれを詰みではない評価値として "cp ±35281" (= 内部値 ±31753) で出力する。
-# 勝率と結びついた評価値ではないので、--score-rescale で倍率を掛けず、この値のまま書き出す
-# (psv_fit_scale.py の --max-abs と BulletOu の score_drop_abs 31753 で除外できるように)。
-VALUE_SUPERIOR = VALUE_MATE_IN_MAX_PLY - 1
-PAWN_VALUE = 90  # USI の "cp" は 100 * Value / PawnValue で正規化されて出力される
-
-READY_TIMEOUT = 120.0  # isready に readyok が返るまで待つ秒数 (置換表のクリアを含む)
 
 PSV_STRUCT = struct.Struct("<32shHHbB")  # sfen, score, move, gamePly, game_result, padding
 assert PSV_STRUCT.size == 40
 
 
-class EngineError(RuntimeError):
-    pass
-
-
-class EngineTimeout(EngineError):
-    pass
-
-
 # ---------------------------------------------------------------------------
-# 評価値
+# エンジンの設定と起動
 # ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class Score:
-    """USI の info から読んだ評価値 (手番側視点)。
-
-    kind "psv" は入力 PSV の評価値 (--input-psv --input-score play)。raw は PSV の score 欄の整数で、
-    もう PSV に書く単位・尺度になっているので、to_value はそのまま返し、--score-rescale の倍率も掛けない。
-    """
-
-    kind: Literal["cp", "mate", "psv"]
-    raw: str  # "123" / "-5" / "-0" / "+" など USI の表記そのまま
-    bound: str | None = None  # "lowerbound" / "upperbound" / None
-
-    def to_value(self, unit: Literal["internal", "cp"]) -> int:
-        """PSV に書く整数値へ変換する。
-
-        詰みは やねうら王の内部表現 (±(VALUE_MATE - 手数)) にする。
-        ``unit == "internal"`` のとき cp を やねうら王内部の Value に戻す。
-        やねうら王は cp = trunc(100 * Value / PawnValue) で出力するので、その正確な逆は
-        |Value| = ceil(|cp| * PawnValue / 100)。以前の切り捨て (|cp| * 90 // 100) は
-        8 割以上の局面で元の値より 1 小さくなっていた (例: Value 10283 → cp 11425 → 10282)。
-        """
-        if self.kind == "psv":
-            return int(self.raw)
-        if self.kind == "mate":
-            negative = self.raw.startswith("-")
-            digits = self.raw.lstrip("+-")
-            ply = int(digits) if digits else MAX_PLY
-            v = VALUE_MATE - ply
-            return -v if negative else v
-        cp = int(self.raw)
-        if unit == "cp":
-            return clamp_i16(cp)
-        sign = -1 if cp < 0 else 1
-        return clamp_i16(sign * ((abs(cp) * PAWN_VALUE + 99) // 100))
-
-    def __str__(self) -> str:
-        s = f"{self.kind} {self.raw}"
-        return f"{s} {self.bound}" if self.bound else s
-
-
-def clamp_i16(v: int) -> int:
-    return max(-32767, min(32767, v))
-
-
-def parse_info_score(line: str, any_multipv: bool = False) -> Score | None:
-    """``info ... score cp 123 [lowerbound|upperbound] ...`` から評価値を取り出す。
-
-    any_multipv=False なら multipv 2 以降の行は無視する (multipv 1 か、multipv の付かない行だけ)。
-    """
-    toks = line.split()
-    if len(toks) < 4 or toks[0] != "info" or toks[1] == "string":
-        return None
-    if "multipv" in toks and not any_multipv:
-        i = toks.index("multipv")
-        if i + 1 < len(toks) and toks[i + 1] != "1":
-            return None
-    try:
-        i = toks.index("score")
-    except ValueError:
-        return None
-    if i + 2 >= len(toks) or toks[i + 1] not in ("cp", "mate"):
-        return None
-    bound = None
-    if i + 3 < len(toks) and toks[i + 3] in ("lowerbound", "upperbound"):
-        bound = toks[i + 3]
-    kind: Literal["cp", "mate"] = "cp" if toks[i + 1] == "cp" else "mate"
-    raw = toks[i + 2]
-    if kind == "cp":
-        try:
-            int(raw)
-        except ValueError:
-            return None
-    else:  # "5" / "-5" / "+5" / "+" / "-" だけを受け付ける (それ以外は手数に直せない)
-        digits = raw[1:] if raw[:1] in ("+", "-") else raw
-        if not (digits == "" and raw in ("+", "-")) and not (digits.isascii() and digits.isdigit()):
-            return None
-    return Score(kind, raw, bound)
-
-
-# ---------------------------------------------------------------------------
-# USI エンジン
-# ---------------------------------------------------------------------------
-
-
-@dataclass(slots=True)
-class GoResult:
-    bestmove: str
-    score: Score | None  # bestmove 直前の最終評価値 (bound なしを優先)
-    elapsed: float = 0.0  # go を送ってから bestmove が届くまでの秒数
-
-
-_WARNED: set[str] = set()  # 一度警告したエンジンのエラーメッセージ (毎局同じものが出るのを抑える)
-_WARNED_LOCK = threading.Lock()
-
-
-class _Watchdog:
-    """応答待ちの時間切れを見張るスレッド (全エンジンで 1 本)。
-
-    エンジンの出力は対局のスレッドが直接 readline で読む (読み取り専用のスレッドとキューを挟まない
-    ので、1 行ごとのスレッドの受け渡しがない)。待ち時間の上限はエンジンの deadline に書いておき、
-    このスレッドが 0.1 秒ごとに見て、過ぎていたらそのエンジンを強制終了する。強制終了すると
-    readline が EOF を返すので、読んでいた側はそこで時間切れ (EngineTimeout) として扱う。
-    deadline の設定・解除はただの代入なので、1 手ごとの処理にロックや通知の手間がかからない。
-    """
-
-    INTERVAL = 0.1
-
-    def __init__(self) -> None:
-        self.engines: set[UsiEngine] = set()
-        self.lock = threading.Lock()
-        self.thread: threading.Thread | None = None
-
-    def add(self, e: UsiEngine) -> None:
-        with self.lock:
-            self.engines.add(e)
-            if self.thread is None:
-                self.thread = threading.Thread(target=self._run, name="usi-watchdog", daemon=True)
-                self.thread.start()
-
-    def remove(self, e: UsiEngine) -> None:
-        with self.lock:
-            self.engines.discard(e)
-
-    def _run(self) -> None:
-        while True:
-            time.sleep(self.INTERVAL)
-            now = time.monotonic()
-            with self.lock:
-                targets = [e for e in self.engines if e.deadline is not None and now > e.deadline]
-            for e in targets:
-                e.timed_out = True
-                try:
-                    e.proc.kill()
-                except OSError:
-                    pass
-
-
-_WATCHDOG = _Watchdog()
-
-
-class UsiEngine:
-    """1 つのやねうら王プロセスとの USI 通信。"""
-
-    def __init__(
-        self,
-        path: Path,
-        cwd: Path,
-        options: list[tuple[str, str]],
-        name: str,
-        io_log: IO[str] | None = None,
-        timeout: float | None = None,
-        prefer_exact: bool = False,
-        priority_flags: int = 0,
-    ) -> None:
-        self.name = name
-        self.io_log = io_log
-        self.timeout = timeout
-        self.prefer_exact = prefer_exact
-        self.own_book = dict(options).get("USI_OwnBook", "true")
-        # 最後に送った USI_OwnBook の値 (同じ値は送り直さない)。--option で指定していなければ未送信
-        self.book_sent: str | None = dict(options).get("USI_OwnBook")
-        self.ready = False  # isready を 1 回でも済ませたか
-        # 探索木の局面の収集 (start_sampling_engine が設定する)。sample_rate が None なら集めていない。
-        # sample_all: すべての探索で集める (False なら go の tree_sample を渡した探索だけ)
-        self.sample_rate: str | None = None
-        self.sample_all = True
-        # --tree-sample-{rate,per-search,root}-{main,branch,better}: USI オプション → 探索の種類 → 値
-        # (種類によって値が違うオプションだけ。探索の種類は "main" / "branch" / "better" / "other")
-        self.sample_by: dict[str, dict[str, str]] = {}
-        self.sample_sent: dict[str, str] = {}  # 今エンジンに送ってある値 (SearchTreeSampleRate と sample_by のもの)
-        self.deadline: float | None = None  # この時刻を過ぎても応答がなければ見張りが強制終了する
-        self.timed_out = False  # 見張りが時間切れで強制終了した
-        self.last_time = 0.0  # 最後に readline で返した行を受け取った時刻 (time.monotonic)
-        self.recent: collections.deque[str] = collections.deque(maxlen=15)  # 直近の出力 (異常終了時の表示用)
-        # Ctrl+C がエンジンに直接届くと対局途中で落ちるため、別プロセスグループで起動する
-        # (本スクリプトが終了すると stdin が閉じ、やねうら王は EOF で終了する)。
-        if sys.platform == "win32":
-            group_kw: dict = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | priority_flags}
-        else:
-            group_kw = {"start_new_session": True}
-        try:
-            self.proc = subprocess.Popen(
-                [str(path)],
-                cwd=str(cwd),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=None,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                **group_kw,
-            )
-        except OSError as e:
-            raise EngineError(f"エンジンを起動できません: {path}: {e}") from e
-        assert self.proc.stdout is not None and self.proc.stdin is not None
-        self._stdout = self.proc.stdout
-        self._stdin = self.proc.stdin
-        _WATCHDOG.add(self)
-
-        self.usi_options: set[str] = set()  # usi に対してエンジンが返したオプション名
-        try:
-            self.send("usi")
-            self.deadline = time.monotonic() + 60
-            try:
-                while True:
-                    toks = self._read().split()
-                    if toks[:1] == ["usiok"]:
-                        break
-                    if toks[:2] == ["option", "name"] and len(toks) >= 3:
-                        end = toks.index("type") if "type" in toks else len(toks)
-                        self.usi_options.add(" ".join(toks[2:end]))
-            finally:
-                self.deadline = None
-            for k, v in options:
-                self.send(f"setoption name {k} value {v}")
-        except EngineError:
-            self.quit(force=True)  # 応答しないまま残ると、本スクリプトの終了後もプロセスが残り続ける
-            raise
-
-    def send(self, cmd: str) -> None:
-        """1 行以上のコマンドをまとめて送る (改行で区切ったものは 1 回の書き込みで送る)。"""
-        if self.io_log:
-            for c in cmd.split("\n"):
-                self.io_log.write(f"[{self.name}] > {c}\n")
-        try:
-            self._stdin.write(cmd + "\n")
-            self._stdin.flush()
-        except (BrokenPipeError, OSError, ValueError) as e:
-            raise EngineError(f"[{self.name}] エンジンへの送信に失敗: {e}") from e
-
-    def _read(self) -> str:
-        """1 行読む (待ち時間の上限は呼ぶ側が self.deadline に設定しておく)。"""
-        try:
-            raw = self._stdout.readline()
-        except (OSError, ValueError):
-            raw = ""
-        if not raw:  # EOF: エンジンが終了した、または見張りが時間切れで強制終了した
-            if self.timed_out:
-                raise EngineTimeout(f"[{self.name}] 応答待ちがタイムアウトしました")
-            try:
-                code = self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                code = None
-            tail = "\n    ".join(self.recent) or "(出力なし)"
-            raise EngineError(f"[{self.name}] エンジンが終了しました (exit={code})。エンジンの最後の出力:\n    {tail}")
-        self.last_time = time.monotonic()
-        line = raw.rstrip("\r\n")
-        if self.io_log:
-            self.io_log.write(f"[{self.name}] < {line}\n")
-        self.recent.append(line)
-        # 探索木の局面の収集のメッセージ (ファイルを開けない・書けない、Rate が不正) は "Error" を含まないが、
-        # 見落とすと黙って何も集まらないので表示する
-        if ("Error" in line and (line.startswith("info string") or line.startswith("Error"))) or \
-                (line.startswith("info string") and "SearchTreeSample" in line):
-            with _WARNED_LOCK:
-                first = line not in _WARNED
-                _WARNED.add(line)
-            if first:
-                log.warning("[%s] エンジン: %s (同じメッセージは以降表示しません)", self.name, line)
-            else:
-                log.debug("[%s] エンジン: %s", self.name, line)
-        return line
-
-    def readline(self, timeout: float | None) -> str:
-        self.deadline = None if timeout is None else time.monotonic() + timeout
-        try:
-            return self._read()
-        finally:
-            self.deadline = None
-
-    def wait_for(self, token: str, timeout: float | None) -> None:
-        self.deadline = None if timeout is None else time.monotonic() + timeout
-        try:
-            while True:
-                line = self._read()
-                if line.split()[:1] == [token]:
-                    return
-        finally:
-            self.deadline = None
-
-    def set_book(self, value: str) -> None:
-        """USI_OwnBook を value にする (既にその値を送っていれば何もしない)。"""
-        if self.book_sent != value:
-            self.set_option("USI_OwnBook", value)
-            self.book_sent = value
-
-    def new_game(self, isready_each_game: bool = True) -> None:
-        """対局の始めの準備。
-
-        isready_each_game=True: 毎局 isready を送る。やねうら王は isready のたびに置換表の消去と探索スレッドの
-          作り直し (探索の履歴もこのとき作り直される) をする (Threads=1 でも 1 回に 50 ミリ秒ほどかかる)。
-        isready_each_game=False: isready は最初の 1 回だけにし、以降は usinewgame だけを送る。今のやねうら王
-          (9.96git) の usinewgame は何もしないので、置換表 (世代管理で順に上書きされる) も探索の履歴も前局から引き継ぐ。
-        """
-        self.set_book(self.own_book)  # 前局の解析で切った定跡を戻す (変わっていなければ送らない)
-        if isready_each_game or not self.ready:
-            self.send("isready")
-            try:
-                self.wait_for("readyok", timeout=READY_TIMEOUT)
-            except EngineTimeout:
-                raise EngineTimeout(f"[{self.name}] isready に {READY_TIMEOUT:.0f} 秒応答がありません") from None
-            self.ready = True
-        self.send("usinewgame")
-
-    def _send_sample_opt(self, name: str, value: str) -> None:
-        if self.sample_sent.get(name) != value:
-            self.set_option(name, value)
-            self.sample_sent[name] = value
-
-    def set_tree_sample(self, on: bool, kind: str = "other") -> None:
-        """次の探索で探索木の局面を集めるかどうかと、集めるときの設定。値が変わるときだけ送る。
-
-        kind: 探索の種類 ("main" = 本筋の解析、"branch" = 枝分かれ局面、"better" = --output-better の子局面、
-        "other" = それ以外)。集めるときは SearchTreeSampleRate・SearchTreeSamplePerSearch・SearchTreeSampleRoot を
-        その種類の値 (--tree-sample-*-<種類>。指定がなければ --option の値) にし、集めないときは Rate を 0 にする。"""
-        if self.sample_rate is None:
-            return
-        on = on or self.sample_all
-        rate = self.sample_by.get(SAMPLE_RATE_OPT, {}).get(kind, self.sample_rate)
-        self._send_sample_opt(SAMPLE_RATE_OPT, rate if on else "0")
-        if on:
-            for name in (SAMPLE_PER_SEARCH_OPT, SAMPLE_ROOT_OPT):
-                if name in self.sample_by:
-                    self._send_sample_opt(name, self.sample_by[name][kind])
-
-    def go(self, position: str, go_args: str, extra_wait: float = 0.0, tree_sample: bool | str = False) -> GoResult:
-        """go を送り、bestmove と評価値・消費時間を返す。
-
-        extra_wait: --go-timeout に上乗せして待つ秒数 (持ち時間制で、その手に使ってよい時間を渡す)。
-        tree_sample: 解析の探索 (--tree-sample-searches analysis のとき、探索木の局面を集める探索)。
-            探索の種類 ("main" = 本筋の解析、"branch" = 枝分かれ局面、"better" = --output-better の子局面) を渡す
-            (--tree-sample-*-<種類> の設定を選ぶのに使う)。
-        """
-        self.go_send(position, go_args, extra_wait, tree_sample)
-        return self.go_recv()
-
-    def go_send(self, position: str, go_args: str, extra_wait: float = 0.0, tree_sample: bool | str = False) -> None:
-        """go を送るだけ (結果は go_recv で受け取る)。送ってから受け取るまでの間に、呼ぶ側は
-        前の局面の後始末などをしてよい (エンジンの探索と Python の処理が重なる)。"""
-        self.set_tree_sample(bool(tree_sample), tree_sample if isinstance(tree_sample, str) else "other")
-        self.send(f"{position}\ngo {go_args}")  # 局面と go を 1 回の書き込みで送る
-        wait = None if self.timeout is None else self.timeout + extra_wait
-        self._go = (time.monotonic(), position, go_args, wait)
-        self.deadline = None if wait is None else self._go[0] + wait
-
-    def go_recv(self) -> GoResult:
-        """go_send で送った探索の bestmove を待って返す。"""
-        t_go, position, go_args, wait = self._go
-        # 評価値は bestmove が来てから、最後の info 行から順に読む (途中の行は読まない)
-        infos: list[str] = []
-        try:
-            while True:
-                try:
-                    line = self._read()
-                except EngineTimeout:
-                    # 思考が終わらないエンジンは状態が信用できないので、stop で続けずに対局ごと破棄する
-                    raise EngineTimeout(
-                        f"[{self.name}] go {go_args} が {wait:g} 秒で終わりませんでした。局面: {position}"
-                    ) from None
-                if line.startswith("info"):
-                    if "score" in line:
-                        infos.append(line)
-                elif line.startswith("bestmove"):
-                    toks = line.split()
-                    if len(toks) < 2:
-                        raise EngineError(f"[{self.name}] 不正な bestmove: {line!r}")
-                    return GoResult(toks[1], self._last_score(infos), max(0.0, self.last_time - t_go))
-        finally:
-            self.deadline = None
-
-    def _last_score(self, infos: list[str]) -> Score | None:
-        """info 行のうち最後の評価値 (prefer_exact なら bound なしの最後のもの、なければ最後のもの)。"""
-        last_any: Score | None = None
-        for line in reversed(infos):
-            sc = parse_info_score(line)
-            if sc is None:
-                continue
-            if not self.prefer_exact or sc.bound is None:
-                return sc
-            if last_any is None:
-                last_any = sc
-        return last_any
-
-    def go_multipv(self, position: str, go_args: str, n: int) -> list[tuple[str, Score]]:
-        """MultiPV n で探索し、最後に出た候補手と評価値 (手番側視点) を順位の順に返す。
-
-        bound 付きの行は使わない。探索が終わったら MultiPV を 1 に戻す (教師の評価値は MultiPV 1 で取る)。
-        """
-        self.set_tree_sample(False)
-        self.set_option("MultiPV", str(n))
-        cands: dict[int, tuple[str, Score]] = {}
-        wait = self.timeout
-        try:
-            self.send(f"{position}\ngo {go_args}")
-            self.deadline = None if wait is None else time.monotonic() + wait
-            while True:
-                try:
-                    line = self._read()
-                except EngineTimeout:
-                    raise EngineTimeout(
-                        f"[{self.name}] MultiPV の go {go_args} が {wait:g} 秒で終わりませんでした。局面: {position}"
-                    ) from None
-                if line.startswith("info"):
-                    toks = line.split()
-                    if "pv" not in toks:
-                        continue
-                    sc = parse_info_score(line, any_multipv=True)
-                    if sc is None or sc.bound is not None:
-                        continue
-                    i = toks.index("pv")
-                    if i + 1 >= len(toks):
-                        continue
-                    k = 1
-                    if "multipv" in toks:
-                        try:
-                            k = int(toks[toks.index("multipv") + 1])
-                        except (IndexError, ValueError):
-                            continue
-                    cands[k] = (toks[i + 1], sc)  # 深い反復ほど後に出るので上書きする
-                elif line.startswith("bestmove"):
-                    break
-        finally:
-            self.deadline = None
-            try:
-                self.set_option("MultiPV", "1")
-            except EngineError:
-                pass  # エンジンが落ちている。呼んだ側が対局ごと破棄する
-        return [cands[k] for k in sorted(cands)]
-
-    def set_option(self, name: str, value: str) -> None:
-        self.send(f"setoption name {name} value {value}")
-
-    def quit(self, force: bool = False) -> None:
-        """エンジンを終了する。force なら quit を送らずに強制終了する (応答しないエンジン用)。"""
-        _WATCHDOG.remove(self)
-        if self.proc.poll() is None:
-            if force:
-                self.proc.kill()
-                try:
-                    self.proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    pass
-            else:
-                try:
-                    self.send("quit")
-                    self.proc.wait(timeout=10)
-                except Exception:
-                    self.proc.kill()
-        # 終了済みプロセスへのパイプは close 時の flush で OSError になることがあるので握りつぶす
-        for f in (self._stdin, self._stdout):
-            try:
-                f.close()
-            except OSError:
-                pass
-
-
-# 探索木の局面の収集 (ENABLE_SEARCH_TREE_SAMPLING 付きのやねうら王) の USI オプション
-SAMPLE_FILE_OPT = "SearchTreeSampleFile"
-SAMPLE_RATE_OPT = "SearchTreeSampleRate"
-SAMPLE_MODE_OPT = "SearchTreeSampleMode"  # パッチを当てたやねうら王だけ (Random / DepthLeaf)
-SAMPLE_PER_SEARCH_OPT = "SearchTreeSamplePerSearch"  # 同上
-SAMPLE_ROOT_OPT = "SearchTreeSampleRoot"  # All / BestMove (2026-12-23 の追加パッチから)
-# DepthLeaf の候補の絞り込みと選び方 (同上。(名前, 既定値))
-SAMPLE_LEAF_OPTS = (("SearchTreeSampleMaxStatic", "0"), ("SearchTreeSampleQuiet", "false"),
-                    ("SearchTreeSampleWeight", "Uniform"), ("SearchTreeSampleBalanceScale", "600"),
-                    (SAMPLE_ROOT_OPT, "All"))
-SAMPLE_KINDS = (("main", "本筋"), ("branch", "枝分かれ"), ("better", "better"))  # --tree-sample-*-<種類>
-# --tree-sample-<名前>-<種類> で種類ごとに変えられる USI オプション: (名前, USI オプション, --option がないときの値)
-SAMPLE_KIND_OPTS = (("rate", SAMPLE_RATE_OPT, "0"), ("per_search", SAMPLE_PER_SEARCH_OPT, "1"),
-                    ("root", SAMPLE_ROOT_OPT, "All"))
 
 
 def sample_by_kind(cfg: argparse.Namespace, sp: "EngineSpec") -> dict[str, dict[str, str]]:
@@ -660,9 +181,6 @@ def sample_by_kind(cfg: argparse.Namespace, sp: "EngineSpec") -> dict[str, dict[
         if any(v != base for v in by.values()):
             out[name] = by
     return out
-
-
-SAMPLE_RECORD = 40
 
 
 def sample_rate_arg(text: str) -> str:
@@ -714,22 +232,6 @@ def per_process_sample_spec(sp: "EngineSpec", wid: int, tag: str) -> tuple["Engi
     return EngineSpec(sp.path, sp.cwd, opts), path
 
 
-def repair_sample_tail(path: Path, name: str) -> None:
-    """探索木の局面のファイルの末尾の書きかけのレコードを切り落とす。
-
-    エンジンを探索中に強制終了すると、40 バイトに足りないレコードが末尾に残ることがある。
-    そのまま追記すると、それ以降のレコードがすべてずれるので、エンジンを起動する前に切り落とす
-    (このファイルに書くのは、このワーカーのこのエンジンだけなので、切り落としても安全)。"""
-    if not path.is_file():  # まだない (フォルダなどで開けないときは、エンジンがメッセージを出す)
-        return
-    size = path.stat().st_size
-    extra = size % SAMPLE_RECORD
-    if extra:
-        with open(path, "r+b") as f:
-            f.truncate(size - extra)
-        log.warning("[%s] %s の末尾の書きかけのレコード %d バイトを切り落としました", name, path, extra)
-
-
 def start_sampling_engine(sp: "EngineSpec", wid: int, tag: str, cfg: argparse.Namespace,
                           io_log: IO[str] | None) -> "UsiEngine":
     """1 つのエンジンを起動する。探索木の局面を集めるなら、プロセスごとのファイルにして末尾を直してから。"""
@@ -739,31 +241,13 @@ def start_sampling_engine(sp: "EngineSpec", wid: int, tag: str, cfg: argparse.Na
         repair_sample_tail(sample_path, name)
     e = UsiEngine(sp.path, sp.cwd, list(sp.options), name, io_log, cfg.go_timeout, cfg.prefer_exact,
                   cfg.priority_flags)
-    if sample_path is not None and SAMPLE_FILE_OPT not in e.usi_options:
-        e.quit(force=True)
-        raise EngineError(f"[{name}] {sp.path} には USI オプション {SAMPLE_FILE_OPT} がありません。"
-                          "ENABLE_SEARCH_TREE_SAMPLING 付きでビルドしたやねうら王 (NNUE / SFNN 版) を使ってください")
     opts = dict(sp.options)
-    for k in (SAMPLE_MODE_OPT, SAMPLE_PER_SEARCH_OPT, *(name for name, _ in SAMPLE_LEAF_OPTS)):
-        if k in opts and k not in e.usi_options:
-            e.quit(force=True)
-            raise EngineError(f"[{name}] {sp.path} には USI オプション {k} がありません。"
-                              "追加パッチ (YaneuraOu-masterX-extra) を当てて ENABLE_SEARCH_TREE_SAMPLING 付きで"
-                              "ビルドしたやねうら王を使ってください")
     if sample_path is not None:
         e.sample_rate = opts.get(SAMPLE_RATE_OPT, "0")
         e.sample_all = sample_all_searches(cfg, sp)
         e.sample_by = sample_by_kind(cfg, sp)
         # 起動時の setoption で --option の値を送ってある (--option がなければエンジンの既定値)
         e.sample_sent = {n: opts.get(n, d) for _, n, d in SAMPLE_KIND_OPTS}
-        for opt in e.sample_by:
-            if opt not in e.usi_options:
-                e.quit(force=True)
-                raise EngineError(f"[{name}] {sp.path} には USI オプション {opt} がありません "
-                                  "(--tree-sample-*-main / -branch / -better に必要)。"
-                                  + ("2026-12-23 以降の" if opt == SAMPLE_ROOT_OPT else "")
-                                  + "追加パッチ (YaneuraOu-masterX-SearchTreeSample) を当てて ENABLE_SEARCH_TREE_SAMPLING 付きで"
-                                    "ビルドしたやねうら王を使ってください")
     return e
 
 
@@ -806,431 +290,6 @@ def quit_engines(engines: Engines, force: bool = False) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 将棋の盤面 (純 Python 実装。CPU 命令セットに依存する拡張モジュールを使わない)
-# ---------------------------------------------------------------------------
-# 駒種・駒・升の番号は やねうら王と同じ:
-#   駒種 PAWN=1 LANCE=2 KNIGHT=3 SILVER=4 BISHOP=5 ROOK=6 GOLD=7 KING=8,
-#        成駒 = 元の駒種 + 8 (PRO_PAWN=9 ... HORSE=13 DRAGON=14), 後手の駒 = 駒種 + 16
-#   升   sq = (筋 - 1) * 9 + (段 - 1)   (1一 = 0, 1九 = 8, 9九 = 80)
-
-BLACK, WHITE = 0, 1
-PAWN, LANCE, KNIGHT, SILVER, BISHOP, ROOK, GOLD, KING = range(1, 9)
-PROMOTE = 8
-HORSE, DRAGON = BISHOP + PROMOTE, ROOK + PROMOTE
-
-SFEN_PIECE = {"P": PAWN, "L": LANCE, "N": KNIGHT, "S": SILVER, "B": BISHOP, "R": ROOK, "G": GOLD, "K": KING}
-PIECE_SFEN = {v: k for k, v in SFEN_PIECE.items()}
-START_SFEN = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1"
-
-_DIAG = ((-1, -1), (1, -1), (-1, 1), (1, 1))
-_ORTHO = ((0, -1), (-1, 0), (1, 0), (0, 1))
-_KING8 = _DIAG + _ORTHO
-_GOLD6 = ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (0, 1))
-_SILVER5 = ((-1, -1), (0, -1), (1, -1), (-1, 1), (1, 1))
-# 先手から見た方向 (筋の増減, 段の増減)。段 -1 が前。
-_STEP_B = {PAWN: ((0, -1),), LANCE: (), KNIGHT: (), SILVER: _SILVER5, BISHOP: (), ROOK: (),
-           GOLD: _GOLD6, KING: _KING8, PAWN + PROMOTE: _GOLD6, LANCE + PROMOTE: _GOLD6,
-           KNIGHT + PROMOTE: _GOLD6, SILVER + PROMOTE: _GOLD6, HORSE: _ORTHO, DRAGON: _DIAG}
-_SLIDE_B = {LANCE: ((0, -1),), BISHOP: _DIAG, ROOK: _ORTHO, HORSE: _DIAG, DRAGON: _ORTHO}
-_JUMP_B = {KNIGHT: ((-1, -2), (1, -2))}
-
-
-def _flip(dirs: tuple) -> tuple:
-    return tuple((-df, -dr) for df, dr in dirs)
-
-
-def _build_tables():
-    nxt: dict[tuple[int, int], list[int]] = {}
-    rays: dict[tuple[int, int], list[tuple[int, ...]]] = {}
-    for d in _KING8 + ((-1, -2), (1, -2), (-1, 2), (1, 2)):
-        nxt[d] = []
-        rays[d] = []
-        for sq in range(81):
-            f, r = divmod(sq, 9)
-            ray = []
-            nf, nr = f + d[0], r + d[1]
-            while 0 <= nf < 9 and 0 <= nr < 9:
-                ray.append(nf * 9 + nr)
-                nf, nr = nf + d[0], nr + d[1]
-            nxt[d].append(ray[0] if ray else -1)
-            rays[d].append(tuple(ray))
-    step, slide, jump = {}, {}, {}
-    for pt in range(1, 15):
-        for c in (BLACK, WHITE):
-            pc = pt | (c << 4)
-            fl = (lambda x: x) if c == BLACK else _flip
-            step[pc] = fl(_STEP_B.get(pt, ()))
-            slide[pc] = fl(_SLIDE_B.get(pt, ()))
-            jump[pc] = fl(_JUMP_B.get(pt, ()))
-    return nxt, rays, step, slide, jump
-
-
-_NEXT, _RAYS, _STEP, _SLIDE, _JUMP = _build_tables()
-_STEP_SET = {pc: frozenset(v) for pc, v in _STEP.items()}
-_SLIDE_SET = {pc: frozenset(v) for pc, v in _SLIDE.items()}
-
-# 着手の内部表現: (from, to, promote, drop_piece_type)  駒打ちは from = -1
-Move = tuple[int, int, bool, int]
-
-
-def sq_to_usi(sq: int) -> str:
-    return f"{sq // 9 + 1}{chr(ord('a') + sq % 9)}"
-
-
-def usi_to_sq(f: str, r: str) -> int:
-    fi, ri = ord(f) - ord("1"), ord(r) - ord("a")
-    if not (0 <= fi < 9 and 0 <= ri < 9):
-        raise ValueError
-    return fi * 9 + ri
-
-
-def move_to_usi(m: Move) -> str:
-    frm, to, promote, drop = m
-    if frm < 0:
-        return f"{PIECE_SFEN[drop]}*{sq_to_usi(to)}"
-    return sq_to_usi(frm) + sq_to_usi(to) + ("+" if promote else "")
-
-
-def move_from_usi(s: str) -> Move | None:
-    try:
-        if len(s) == 4 and s[1] == "*":
-            pt = SFEN_PIECE.get(s[0])
-            if pt is None or pt == KING:
-                return None
-            return (-1, usi_to_sq(s[2], s[3]), False, pt)
-        if len(s) in (4, 5) and (len(s) == 4 or s[4] == "+"):
-            return (usi_to_sq(s[0], s[1]), usi_to_sq(s[2], s[3]), len(s) == 5, 0)
-    except ValueError:
-        return None
-    return None
-
-
-def move16(m: Move) -> int:
-    """やねうら王の Move16 (PSV の move 欄)。"""
-    frm, to, promote, drop = m
-    if frm < 0:
-        return to + (drop << 7) + (1 << 14)
-    return to + (frm << 7) + ((1 << 15) if promote else 0)
-
-
-class BitWriter:
-    __slots__ = ("data", "cursor")
-
-    def __init__(self) -> None:
-        self.data = bytearray(32)
-        self.cursor = 0
-
-    def bits(self, value: int, n: int) -> None:
-        for i in range(n):
-            if value & (1 << i):
-                self.data[self.cursor >> 3] |= 1 << (self.cursor & 7)
-            self.cursor += 1
-
-
-# やねうら王 extra/sfen_packer.cpp の符号表 (code, bits)
-_HUFF = {0: (0x00, 1), PAWN: (0x01, 2), LANCE: (0x03, 4), KNIGHT: (0x0B, 4), SILVER: (0x07, 4),
-         BISHOP: (0x1F, 6), ROOK: (0x3F, 6), GOLD: (0x0F, 5)}
-_HUFF_BOX = {PAWN: (0x02, 2), LANCE: (0x09, 4), KNIGHT: (0x0D, 4), SILVER: (0x0B, 4),
-             BISHOP: (0x2F, 6), ROOK: (0x3F, 6), GOLD: (0x1B, 5)}
-_HAND_ORDER = (PAWN, LANCE, KNIGHT, SILVER, GOLD, BISHOP, ROOK)  # Apery の手駒順
-_TOTAL = {PAWN: 18, LANCE: 4, KNIGHT: 4, SILVER: 4, BISHOP: 2, ROOK: 2, GOLD: 4}
-
-
-class Position:
-    """合法手生成・王手判定・千日手用キー・PackedSfen 出力ができる最小限の将棋盤。"""
-
-    __slots__ = ("board", "hands", "turn", "ply", "king")
-
-    def __init__(self, sfen: str = START_SFEN) -> None:
-        self.set_sfen(sfen)
-
-    # ---- SFEN ----
-    def set_sfen(self, sfen: str) -> None:
-        toks = sfen.split()
-        if len(toks) < 3:
-            raise ValueError(f"不正な sfen: {sfen!r}")
-        rows = toks[0].split("/")
-        if len(rows) != 9:
-            raise ValueError(f"不正な sfen: {sfen!r}")
-        self.board = [0] * 81
-        self.king = [-1, -1]
-        for r, row in enumerate(rows):
-            f = 8
-            promoted = False
-            for ch in row:
-                if ch.isdigit():
-                    f -= int(ch)
-                elif ch == "+":
-                    promoted = True
-                else:
-                    pt = SFEN_PIECE.get(ch.upper())
-                    if pt is None or f < 0:
-                        raise ValueError(f"不正な sfen: {sfen!r}")
-                    if promoted:
-                        pt += PROMOTE
-                    c = BLACK if ch.isupper() else WHITE
-                    sq = f * 9 + r
-                    self.board[sq] = pt | (c << 4)
-                    if pt == KING:
-                        self.king[c] = sq
-                    f -= 1
-                    promoted = False
-            if f != -1:
-                raise ValueError(f"不正な sfen: {sfen!r}")
-        if toks[1] not in ("b", "w"):
-            raise ValueError(f"不正な sfen: {sfen!r}")
-        self.turn = BLACK if toks[1] == "b" else WHITE
-        self.hands = [[0] * 8, [0] * 8]
-        if toks[2] != "-":
-            n = 0
-            for ch in toks[2]:
-                if ch.isdigit():
-                    n = n * 10 + int(ch)
-                    continue
-                pt = SFEN_PIECE.get(ch.upper())
-                if pt is None or pt == KING:
-                    raise ValueError(f"不正な sfen: {sfen!r}")
-                self.hands[BLACK if ch.isupper() else WHITE][pt] += n or 1
-                n = 0
-        self.ply = int(toks[3]) if len(toks) > 3 else 1
-
-    def sfen(self) -> str:
-        rows = []
-        for r in range(9):
-            row, empty = "", 0
-            for f in range(8, -1, -1):
-                pc = self.board[f * 9 + r]
-                if not pc:
-                    empty += 1
-                    continue
-                if empty:
-                    row += str(empty)
-                    empty = 0
-                pt = pc & 15
-                s = ("+" + PIECE_SFEN[pt - PROMOTE]) if pt > KING else PIECE_SFEN[pt]
-                row += s if pc >> 4 == BLACK else s.lower()
-            rows.append(row + (str(empty) if empty else ""))
-        hand = ""
-        for c in (BLACK, WHITE):
-            for pt in (ROOK, BISHOP, GOLD, SILVER, KNIGHT, LANCE, PAWN):
-                n = self.hands[c][pt]
-                if n:
-                    s = PIECE_SFEN[pt] if c == BLACK else PIECE_SFEN[pt].lower()
-                    hand += (str(n) if n > 1 else "") + s
-        return f"{'/'.join(rows)} {'bw'[self.turn]} {hand or '-'} {self.ply}"
-
-    # ---- 利き ----
-    def attacked(self, sq: int, by: int) -> bool:
-        """升 sq に手番 by の駒が利いているか。"""
-        if sq < 0:
-            return False
-        board = self.board
-        for d in _KING8:
-            back = (-d[0], -d[1])
-            first = True
-            for s in _RAYS[d][sq]:
-                pc = board[s]
-                if pc:
-                    if pc >> 4 == by and ((first and back in _STEP_SET[pc]) or back in _SLIDE_SET[pc]):
-                        return True
-                    break
-                first = False
-        knight = KNIGHT | (by << 4)
-        for df, dr in _JUMP[knight]:
-            s = _NEXT[(-df, -dr)][sq]
-            if s >= 0 and board[s] == knight:
-                return True
-        return False
-
-    def in_check(self) -> bool:
-        return self.attacked(self.king[self.turn], self.turn ^ 1)
-
-    # ---- 指し手の実行 ----
-    def do_move(self, m: Move) -> int:
-        frm, to, promote, drop = m
-        c = self.turn
-        board = self.board
-        captured = 0
-        if frm < 0:
-            board[to] = drop | (c << 4)
-            self.hands[c][drop] -= 1
-        else:
-            pc = board[frm]
-            captured = board[to]
-            if captured:
-                cpt = captured & 15
-                self.hands[c][cpt - PROMOTE if cpt > KING else cpt] += 1
-            board[to] = pc + PROMOTE if promote else pc
-            board[frm] = 0
-            if pc & 15 == KING:
-                self.king[c] = to
-        self.turn ^= 1
-        self.ply += 1
-        return captured
-
-    def undo_move(self, m: Move, captured: int) -> None:
-        frm, to, promote, drop = m
-        self.turn ^= 1
-        self.ply -= 1
-        c = self.turn
-        board = self.board
-        if frm < 0:
-            board[to] = 0
-            self.hands[c][drop] += 1
-        else:
-            pc = board[to]
-            board[frm] = pc - PROMOTE if promote else pc
-            board[to] = captured
-            if captured:
-                cpt = captured & 15
-                self.hands[c][cpt - PROMOTE if cpt > KING else cpt] -= 1
-            if pc & 15 == KING:
-                self.king[c] = frm
-
-    # ---- 合法手 ----
-    def _pseudo_moves(self):
-        c = self.turn
-        board = self.board
-        for frm in range(81):
-            pc = board[frm]
-            if not pc or pc >> 4 != c:
-                continue
-            pt = pc & 15
-            targets = []
-            for d in _STEP[pc]:
-                to = _NEXT[d][frm]
-                if to >= 0:
-                    targets.append(to)
-            for d in _JUMP[pc]:
-                to = _NEXT[d][frm]
-                if to >= 0:
-                    targets.append(to)
-            for d in _SLIDE[pc]:
-                for to in _RAYS[d][frm]:
-                    targets.append(to)
-                    if board[to]:
-                        break
-            for to in targets:
-                t = board[to]
-                if t and t >> 4 == c:
-                    continue
-                if pt <= ROOK:  # 成れる駒
-                    r_to = to % 9 if c == BLACK else 8 - to % 9  # 手番側から見た段 (0 = 一段目)
-                    r_frm = frm % 9 if c == BLACK else 8 - frm % 9
-                    if r_to <= 2 or r_frm <= 2:
-                        yield (frm, to, True, 0)
-                    if (pt in (PAWN, LANCE) and r_to == 0) or (pt == KNIGHT and r_to <= 1):
-                        continue  # 行き所のない駒
-                yield (frm, to, False, 0)
-        hand = self.hands[c]
-        if any(hand[1:8]):
-            pawn_files = set()
-            if hand[PAWN]:
-                own_pawn = PAWN | (c << 4)
-                pawn_files = {sq // 9 for sq in range(81) if board[sq] == own_pawn}
-            for pt in range(PAWN, KING):
-                if not hand[pt]:
-                    continue
-                for to in range(81):
-                    if board[to]:
-                        continue
-                    r = to % 9 if c == BLACK else 8 - to % 9
-                    if (pt in (PAWN, LANCE) and r == 0) or (pt == KNIGHT and r <= 1):
-                        continue
-                    if pt == PAWN and to // 9 in pawn_files:
-                        continue  # 二歩
-                    yield (-1, to, False, pt)
-
-    def _is_legal_pseudo(self, m: Move) -> bool:
-        c = self.turn
-        captured = self.do_move(m)
-        try:
-            if self.attacked(self.king[c], c ^ 1):
-                return False
-            if m[0] < 0 and m[3] == PAWN:
-                # 打ち歩詰め: 打った歩で王手になり、相手に合法手がなければ反則
-                front = _NEXT[(0, -1) if c == BLACK else (0, 1)][m[1]]
-                if front >= 0 and front == self.king[c ^ 1] and not self.has_legal_move():
-                    return False
-            return True
-        finally:
-            self.undo_move(m, captured)
-
-    def legal_moves(self) -> list[Move]:
-        return [m for m in self._pseudo_moves() if self._is_legal_pseudo(m)]
-
-    def has_legal_move(self) -> bool:
-        return any(self._is_legal_pseudo(m) for m in self._pseudo_moves())
-
-    # ---- USI 表記での操作 (CshogiPosition と共通) ----
-    def piece_at(self, sq: int) -> int:
-        """升 sq の駒 (駒種 | 手番 << 4、空なら 0)。cshogi と同じ番号付け。"""
-        return self.board[sq]
-
-    def legal_usi(self) -> list[str]:
-        return [move_to_usi(m) for m in self.legal_moves()]
-
-    def push_usi(self, usi: str) -> int | None:
-        """合法手なら指して Move16 を返す。非合法なら盤面を変えずに None。"""
-        m = move_from_usi(usi)
-        if m is None or not self.is_legal(m):
-            return None
-        self.do_move(m)
-        return move16(m)
-
-    def is_legal(self, m: Move) -> bool:
-        return m in set(self._pseudo_moves()) and self._is_legal_pseudo(m)
-
-    # ---- その他 ----
-    def king_sq(self, c: int) -> int:
-        """手番 c の玉の升 (玉がなければ -1)。"""
-        return self.king[c]
-
-    def key(self) -> bytes:
-        """千日手判定用の局面キー (盤面・持ち駒・手番)。"""
-        return bytes(self.board) + bytes(self.hands[0]) + bytes(self.hands[1]) + bytes((self.turn,))
-
-    def pack(self) -> bytes:
-        """やねうら王 SfenPacker::pack() と同じ 32 bytes の PackedSfen。"""
-        w = BitWriter()
-        w.bits(self.turn, 1)
-        w.bits(self.king[BLACK] if self.king[BLACK] >= 0 else 81, 7)
-        w.bits(self.king[WHITE] if self.king[WHITE] >= 0 else 81, 7)
-        box = dict(_TOTAL)
-        for pc in self.board:
-            pt = pc & 15
-            if pt == KING:
-                continue
-            raw = pt - PROMOTE if pt > KING else pt
-            code, n = _HUFF[raw]
-            w.bits(code, n)
-            if not pc:
-                continue
-            if raw != GOLD:
-                w.bits(1 if pt > KING else 0, 1)
-            w.bits(pc >> 4, 1)
-            box[raw] -= 1
-        for c in (BLACK, WHITE):
-            for pt in _HAND_ORDER:
-                code, n = _HUFF[pt]
-                for _ in range(self.hands[c][pt]):
-                    w.bits(code >> 1, n - 1)
-                    if pt != GOLD:
-                        w.bits(0, 1)
-                    w.bits(c, 1)
-                box[pt] -= self.hands[c][pt]
-        for pt in _HAND_ORDER:
-            code, n = _HUFF_BOX[pt]
-            for _ in range(max(0, box[pt])):
-                w.bits(code, n)
-                if pt != GOLD:
-                    w.bits(0, 1)
-        if w.cursor != 256:
-            raise ValueError(f"PackedSfen が 256 bit になりません ({w.cursor} bit): {self.sfen()}")
-        return bytes(w.data)
-
-
-# ---------------------------------------------------------------------------
 # .pack (BulletOu の progress-train などが読む、対局単位の棋譜)
 # ---------------------------------------------------------------------------
 # 1 局の形式 (すべて little endian。BulletOu の crates/bulletou_lib/src/value/loader/shogipack.rs が読む):
@@ -1249,71 +308,6 @@ class Position:
 PACK_NO_SCORE = 32002  # やねうら王の VALUE_NONE
 PACK_REASON = {"mate": 1, "resign": 2, "declaration": 3, "repetition": 4, "perpetual_check": 5,
                "max_moves": 6, "time_loss": 7}
-
-# HCP の符号表 (code, bits)。BulletOu の shogipack.rs (cshogi と同じ) に合わせる。
-# 盤上の駒は 符号 → 先後 1 bit → 成り 1 bit (金は成りの bit なし)。PackedSfen とは符号も bit の順も違う。
-_HCP_BOARD = {0: (0x00, 1), PAWN: (0x01, 2), LANCE: (0x03, 4), KNIGHT: (0x07, 4), SILVER: (0x0B, 4),
-              BISHOP: (0x1F, 6), ROOK: (0x3F, 6), GOLD: (0x0F, 5)}
-_HCP_HAND = (
-    {PAWN: (0x00, 3), LANCE: (0x01, 5), KNIGHT: (0x03, 5), SILVER: (0x05, 5), GOLD: (0x07, 5),
-     BISHOP: (0x1F, 7), ROOK: (0x3F, 7)},  # 先手
-    {PAWN: (0x04, 3), LANCE: (0x11, 5), KNIGHT: (0x13, 5), SILVER: (0x15, 5), GOLD: (0x17, 5),
-     BISHOP: (0x5F, 7), ROOK: (0x7F, 7)},  # 後手
-)
-_HCP_BOX = {PAWN: (0x02, 3), LANCE: (0x09, 5), KNIGHT: (0x0B, 5), SILVER: (0x0D, 5), GOLD: (0x1D, 5),
-            BISHOP: (0x0F, 7), ROOK: (0x2F, 7)}
-
-
-def position_hcp(pos: "Position") -> bytes:
-    """純 Python の Position の HuffmanCodedPos (32 bytes)。cshogi の Board.to_hcp と同じ局面を表す。"""
-    if pos.king[BLACK] < 0 or pos.king[WHITE] < 0:
-        raise ValueError(f"玉のない局面は HuffmanCodedPos にできません: {pos.sfen()}")
-    w = BitWriter()
-    w.bits(pos.turn, 1)
-    w.bits(pos.king[BLACK], 7)
-    w.bits(pos.king[WHITE], 7)
-    box = dict(_TOTAL)
-    for pc in pos.board:
-        pt = pc & 15
-        if pt == KING:
-            continue
-        raw = pt - PROMOTE if pt > KING else pt
-        code, n = _HCP_BOARD[raw]
-        w.bits(code, n)
-        if not pc:
-            continue
-        w.bits(pc >> 4, 1)
-        if raw != GOLD:
-            w.bits(1 if pt > KING else 0, 1)
-        box[raw] -= 1
-    for c in (BLACK, WHITE):
-        for pt in _HAND_ORDER:
-            code, n = _HCP_HAND[c][pt]
-            for _ in range(pos.hands[c][pt]):
-                w.bits(code, n)
-            box[pt] -= pos.hands[c][pt]
-    for pt in _HAND_ORDER:
-        code, n = _HCP_BOX[pt]
-        for _ in range(max(0, box[pt])):
-            w.bits(code, n)
-    if w.cursor != 256:
-        raise ValueError(f"HuffmanCodedPos が 256 bit になりません ({w.cursor} bit): {pos.sfen()}")
-    return bytes(w.data)
-
-
-def move16_to_cshogi(m: int) -> int:
-    """やねうら王の Move16 (PSV の move 欄) を cshogi の move16 にする (cshogi.move16_from_psv と同じ)。
-
-    やねうら王: bit 0-6 = 移動先, bit 7-13 = 移動元 (駒打ちは駒種 1..7), bit 14 = 駒打ち, bit 15 = 成り
-    cshogi   : bit 0-6 = 移動先, bit 7-13 = 移動元 (駒打ちは 81 + 駒種 - 1), bit 14 = 成り
-    (駒種の順は どちらも 歩 香 桂 銀 角 飛 金)
-    """
-    to = m & 0x7F
-    frm = (m >> 7) & 0x7F
-    if m & 0x4000:
-        return to | ((80 + frm) << 7)
-    return to | (frm << 7) | (0x4000 if m & 0x8000 else 0)
-
 
 def pack_end_marker(winner: int | None, reason: str) -> bytes:
     """終局マーカー (u16) と終局理由 (u8)。"""
@@ -1401,110 +395,6 @@ def parse_start_line(line: str) -> tuple[str, list[str]]:
     while rest and rest[-1] in ("resign", "win", "draw", "rep_draw", "timeout"):  # ShogiGUI の sfen の終局の語
         rest = rest[:-1]
     return base, rest
-
-
-_DROP_LETTERS = frozenset("PLNSGBR")
-
-
-def cshogi_legal_usi(b, usi: str) -> int:
-    """USI の指し手が cshogi の盤 b の合法手 (legal_moves = LegalAll) なら cshogi の指し手、そうでなければ 0。
-
-    cshogi の move_from_usi / is_legal は、升の範囲・駒の有無・利き・自玉の安全・二歩・打ち歩詰め・王手の回避は
-    調べるが、行き所のない駒の不成 (1 段目への歩の不成など)・行き所のない駒打ち・成れない成り (金や成駒の成り、
-    敵陣に関係しない成り) は調べない。それらをここで調べる。
-    以前は legal_moves から Python の集合を作って調べていたが (1 手あたり約 20 μs)、それと同じ判定を約 1/10 の時間で行う。
-    全局面の全指し手 (盤上の移動・成り・駒打ちの全組み合わせ 13,608 通り × 800 局面) で以前の判定と一致することを確かめてある。
-    """
-    n = len(usi)
-    if n == 4 and usi[1] == "*":
-        if usi[0] not in _DROP_LETTERS:  # 玉は打てない (cshogi に渡さない)
-            return 0
-    elif not (n == 4 or (n == 5 and usi[4] == "+")):
-        return 0
-    m = b.move_from_usi(usi)
-    if not m:
-        return 0
-    to = m & 0x7F
-    frm = (m >> 7) & 0x7F
-    turn = b.turn
-    rt = to % 9 if turn == 0 else 8 - to % 9  # 手番側から見た段 (0 = 敵陣の一番奥)
-    if frm >= 81:  # 駒打ち (cshogi では from = 81 + 駒種 - 1)
-        pt = frm - 80
-        return 0 if (pt <= 2 and rt == 0) or (pt == 3 and rt <= 1) else m
-    p = b.piece(frm)
-    if p == 0 or (p >> 4) != turn:
-        return 0
-    pt = p & 15
-    if m & 0x4000:  # 成り: 成れる駒 (歩〜飛) で、移動元か移動先が敵陣
-        if pt > ROOK or (rt > 2 and (frm % 9 if turn == 0 else 8 - frm % 9) > 2):
-            return 0
-    elif (pt <= LANCE and rt == 0) or (pt == KNIGHT and rt <= 1):  # 行き所のない駒の不成
-        return 0
-    return m
-
-
-class CshogiPosition:
-    """cshogi の Board を Position と同じ使い方にする薄いラッパー。
-
-    cshogi の is_legal は行き所のない駒の不成 (1 段目への歩の不成など) を合法と判定するため、
-    指し手の合法判定は cshogi_legal_usi で行う (合法手生成 legal_moves に含まれるかと同じ結果になる)。
-    """
-
-    __slots__ = ("b", "_buf")
-
-    def __init__(self, sfen: str = START_SFEN) -> None:
-        self.b = cshogi.Board(sfen)
-        self._buf = np.zeros(32, dtype=np.uint8)
-
-    @property
-    def turn(self) -> int:
-        return self.b.turn
-
-    @property
-    def ply(self) -> int:
-        return self.b.move_number
-
-    def sfen(self) -> str:
-        return self.b.sfen()
-
-    def in_check(self) -> bool:
-        return self.b.is_check()
-
-    def has_legal_move(self) -> bool:
-        return not self.b.is_game_over()
-
-    def piece_at(self, sq: int) -> int:
-        return self.b.piece(sq)
-
-    def legal_usi(self) -> list[str]:
-        return [cshogi.move_to_usi(m) for m in self.b.legal_moves]
-
-    def push_usi(self, usi: str) -> int | None:
-        m = cshogi_legal_usi(self.b, usi)
-        if m == 0:
-            return None
-        mv16 = cshogi.move16_to_psv(cshogi.move16(m))
-        self.b.push(m)
-        return mv16
-
-    def king_sq(self, c: int) -> int:
-        sq = self.b.king_square(c)
-        return sq if 0 <= sq < 81 else -1
-
-    def key(self) -> int:
-        return self.b.zobrist_hash()
-
-    def pack(self) -> bytes:
-        self.b.to_psfen(self._buf)
-        return self._buf.tobytes()
-
-
-Board = Position | CshogiPosition
-
-
-def make_board(base: str, impl: str = "python") -> Board:
-    sfen = START_SFEN if base == "startpos" else base.removeprefix("sfen ")
-    return CshogiPosition(sfen) if impl == "cshogi" else Position(sfen)
 
 
 # ---------------------------------------------------------------------------
@@ -1948,6 +838,16 @@ def input_game(engines: Engines, spec: InputGame, cfg: argparse.Namespace) -> Ga
     return game
 
 
+def analysis_side(game: Game, turn: int, by: str) -> int:
+    """手番が turn の局面を解析するエンジン (engines の添字)。by は --analysis-engine。
+
+      mover  その局面の手番側のエンジン (その局面で実際に手を指したエンジン)
+      black  すべて --engine-black 側の設定のエンジン (--swap-colors で後手を指した局でも同じ)
+      white  すべて --engine-white 側の設定のエンジン
+    """
+    return game.seat[turn] if by == "mover" else (BLACK if by == "black" else WHITE)
+
+
 def analyze_game(engines: Engines, game: Game, go_args: str, use_book: bool, passes: int,
                  order: str = "alternate", by: str = "mover") -> None:
     """対局で使った置換表を残したまま (isready を送らずに)、棋譜を passes 回解析する。
@@ -1956,33 +856,44 @@ def analyze_game(engines: Engines, game: Game, go_args: str, use_book: bool, pas
       alternate  奇数回目 (1, 3, 5, ...) は終局側 → 開始局面、偶数回目 (2, 4, ...) は開始局面 → 終局側
       backward   毎回 終局側 → 開始局面
       forward    毎回 開始局面 → 終局側
-    by (どのエンジンで解析するか):
-      mover  その局面の手番側のエンジン (その局面で実際に手を指したエンジン)
-      black  すべて --engine-black 側の設定のエンジン (--swap-colors で後手を指した局でも同じ)
-      white  すべて --engine-white 側の設定のエンジン
+    by はどのエンジンで解析するか (analysis_side)。
     置換表は次の対局開始時 (new_game の isready。--no-isready-each-game なら消さない) までクリアしない。
     """
     if passes <= 0 or not game.records:
         return
 
-    def side_of(rec: PlyRecord) -> int:
-        return game.seat[rec.turn] if by == "mover" else (BLACK if by == "black" else WHITE)
-
     if not use_book:
         # 定跡にヒットすると探索せずに定跡の評価値が返るため、解析中は定跡を切る。
         # やねうら王は USI_OwnBook を probe のたびに参照するので isready は不要。
-        used = {side_of(rec) for rec in game.records}
+        used = {analysis_side(game, rec.turn, by) for rec in game.records}
         for e in unique_engines({side: engines[side] for side in used}):
             e.set_book("false")
     for n in range(1, passes + 1):
         backward = order == "backward" or (order == "alternate" and n % 2 == 1)
         records = reversed(game.records) if backward else game.records
         for rec in records:
-            side = side_of(rec)
+            side = analysis_side(game, rec.turn, by)
             res = engines[side].go(game.position_cmd(rec.move_index), go_args, tree_sample="main")
             rec.analyses.append(res.score)
             rec.analysis_by.append(side)
             rec.analysis_moves.append(res.bestmove)
+
+
+def analyze_child(engines: Engines, game: Game, cfg: argparse.Namespace, parent: PlyRecord, move: str, child: Board,
+                  passes: int, kind: str) -> PlyRecord:
+    """本筋の局面 parent から move を指した局面 child を、本筋と同じ思考量で passes 回解析する。
+    戻り値の move_usi は、最後の解析の最善手。kind は探索木の局面を集めるときの探索の種類。"""
+    rec = make_record(child, parent.move_index + 1)
+    pos = game.position_cmd(parent.move_index) + (" " if parent.move_index else " moves ") + move
+    side = analysis_side(game, rec.turn, cfg.analysis_engine)
+    for _ in range(passes):
+        res = engines[side].go(pos, cfg.analysis_go_args, tree_sample=kind)
+        rec.analyses.append(res.score)
+        rec.analysis_by.append(side)
+        rec.move_usi = res.bestmove
+    if rec.move_usi not in ("resign", "win", ""):
+        rec.move16 = child.push_usi(rec.move_usi) or 0
+    return rec
 
 
 @dataclass(slots=True)
@@ -2014,10 +925,6 @@ def branch_game(engines: Engines, game: Game, cfg: argparse.Namespace, rng: rand
     """
     targets: frozenset[int] = cfg.branch_buckets
     diff_lim = cfg.branch_diff
-
-    def side_of(turn: int) -> int:
-        by = cfg.analysis_engine
-        return game.seat[turn] if by == "mover" else (BLACK if by == "black" else WHITE)
 
     by_index = {rec.move_index: rec for rec in game.records}
     board = make_board(game.base, cfg.board_impl)
@@ -2060,7 +967,7 @@ def branch_game(engines: Engines, game: Game, cfg: argparse.Namespace, rng: rand
     out: list[BranchRecord] = []
     for rec, sfen, rare, kmoves in parents:
         pos = game.position_cmd(rec.move_index)
-        eng = engines[side_of(rec.turn)]
+        eng = engines[analysis_side(game, rec.turn, cfg.analysis_engine)]
         pool: dict[str, tuple[str, int]] = {}
         ref: int | None = None
         if rare:
@@ -2095,20 +1002,9 @@ def branch_game(engines: Engines, game: Game, cfg: argparse.Namespace, rng: rand
             child = make_board("sfen " + sfen, cfg.board_impl)
             if child.push_usi(mv) is None or not child.has_legal_move():
                 continue  # 非合法 (エンジンの出力の誤り) / 詰んでいる局面は解析しない
-            crec = make_record(child, rec.move_index + 1)
-            if crec.bucket not in targets:
+            if king_bucket(child) not in targets:
                 continue
-            cpos = pos + (" " if rec.move_index else " moves ") + mv
-            cside = side_of(crec.turn)
-            best = ""
-            for _ in range(cfg.branch_analysis_passes):
-                res = engines[cside].go(cpos, cfg.analysis_go_args, tree_sample="branch")
-                crec.analyses.append(res.score)
-                crec.analysis_by.append(cside)
-                best = res.bestmove
-            crec.move_usi = best
-            if best not in ("resign", "win", ""):
-                crec.move16 = child.push_usi(best) or 0
+            crec = analyze_child(engines, game, cfg, rec, mv, child, cfg.branch_analysis_passes, "branch")
             kind, d = pool[mv]
             out.append(BranchRecord(rec, mv, kind, d, crec))
     return out
@@ -2145,10 +1041,6 @@ def better_game(engines: Engines, game: Game, cfg: argparse.Namespace) -> tuple[
     序盤のランダムな手を指した局面 (--record-random-moves で書き出すもの) と、投了・宣言勝ちの局面からは作らない。
     指した後の局面は本筋と同じ思考量 (--analysis-*) で --better-analysis-passes 回解析する。
     """
-    def side_of(turn: int) -> int:
-        by = cfg.analysis_engine
-        return game.seat[turn] if by == "mover" else (BLACK if by == "black" else WHITE)
-
     stats = BetterStats()
     by_index = {rec.move_index: rec for rec in game.records}
     board = make_board(game.base, cfg.board_impl)
@@ -2177,19 +1069,7 @@ def better_game(engines: Engines, game: Game, cfg: argparse.Namespace) -> tuple[
             raise EngineError(f"解析の最善手が非合法手です: {mv} (局面 {sfen})")
         if not child.has_legal_move():
             continue  # 詰んでいる局面は解析しない
-        crec = make_record(child, rec.move_index + 1)
-        pos = game.position_cmd(rec.move_index)
-        cpos = pos + (" " if rec.move_index else " moves ") + mv
-        cside = side_of(crec.turn)
-        best = ""
-        for _ in range(cfg.better_analysis_passes):
-            res = engines[cside].go(cpos, cfg.analysis_go_args, tree_sample="better")
-            crec.analyses.append(res.score)
-            crec.analysis_by.append(cside)
-            best = res.bestmove
-        crec.move_usi = best
-        if best not in ("resign", "win", ""):
-            crec.move16 = child.push_usi(best) or 0
+        crec = analyze_child(engines, game, cfg, rec, mv, child, cfg.better_analysis_passes, "better")
         out.append(BetterRecord(rec, mv, crec))
     return out, stats
 
@@ -2197,73 +1077,6 @@ def better_game(engines: Engines, game: Game, cfg: argparse.Namespace) -> tuple[
 # ---------------------------------------------------------------------------
 # PSV 化
 # ---------------------------------------------------------------------------
-
-
-def mate_sign(sc: Score) -> int:
-    """詰みが確定している評価値なら +1 (手番側が詰ます) / -1 (手番側が詰まされる)、それ以外は 0。
-
-    bound 付きの詰みは、詰みが確定する向きの bound だけを詰みとみなす:
-    詰ます側は lowerbound (少なくともその手数で詰む)、詰まされる側は upperbound。
-    """
-    if sc.kind != "mate":
-        return 0
-    if sc.raw.startswith("-"):
-        return -1 if sc.bound in (None, "upperbound") else 0
-    return 1 if sc.bound in (None, "lowerbound") else 0
-
-
-def sigmoid(x: float) -> float:
-    """1 / (1 + exp(-x))。|x| が大きくても math.exp があふれないように場合分けする。"""
-    if x >= 0:
-        return 1.0 / (1.0 + math.exp(-x))
-    e = math.exp(x)
-    return e / (1.0 + e)
-
-
-def winrate_mean(values: list[int], scale: float) -> int:
-    """評価値を勝率 1 / (1 + exp(-v / scale)) に変換して平均し、評価値に戻す。
-
-    結果は詰みの範囲 (|v| >= VALUE_MATE_IN_MAX_PLY) には入れない。詰みが確定していない値
-    (bound 付きの詰みなど) を平均しただけで、詰みスコアになってしまわないようにするため。
-    """
-    lim = VALUE_MATE_IN_MAX_PLY - 1
-    if all(v == values[0] for v in values):
-        return max(-lim, min(lim, values[0]))  # 全部同じならそのまま (丸め誤差を出さない)
-    p = sum(sigmoid(v / scale) for v in values) / len(values)
-    p = min(max(p, 1e-12), 1.0 - 1e-12)
-    return max(-lim, min(lim, round(scale * math.log(p / (1.0 - p)))))
-
-
-def is_superior(sc: Score | None) -> bool:
-    """優等局面 / 劣等局面の評価値 (VALUE_SUPERIOR、USI では "cp ±35281") か。
-
-    内部値 31753 は cp = trunc(100 * 31753 / 90) = 35281 で出力される (31752 なら 35280)。
-    非詰みの評価値は 31753 を超えないので、内部値に戻して 31753 以上 (|cp| >= 35281) をこの値とみなす。
-    --score-unit cp でも判定は同じ (cp のまま書くときの値は従来どおり ±32767 に丸められる)。
-    """
-    if sc is not None and sc.kind == "psv":
-        return abs(int(sc.raw)) == VALUE_SUPERIOR
-    return (sc is not None and sc.kind == "cp"
-            and (abs(int(sc.raw)) * PAWN_VALUE + 99) // 100 >= VALUE_SUPERIOR)
-
-
-def score_value(sc: Score, unit: Literal["internal", "cp"], factor: float = 1.0) -> int:
-    """評価値を PSV に書く整数にする。factor は --score-rescale の倍率 (S' / S) で、
-    詰みと優等局面 / 劣等局面の値 (is_superior) には掛けない。"""
-    v = sc.to_value(unit)
-    if sc.kind in ("mate", "psv") or factor == 1.0 or is_superior(sc):
-        return v
-    lim = VALUE_MATE_IN_MAX_PLY - 1  # 拡大しても詰みスコアと取り違えないよう、詰みの範囲には入れない
-    return max(-lim, min(lim, round(v * factor)))
-
-
-def is_unconfirmed_mate(sc: Score | None) -> bool:
-    """詰みの表記だが、bound の向きのせいで詰みが確定していない評価値か。
-
-    例: 手番側が詰ます向きの "mate 5 upperbound" は「本当の値はこれ以下」としか言っておらず、
-    勝ちの根拠にならない (探索が詰みの窓から下に外れたときに出る)。詰まされる向きの lowerbound も同じ。
-    """
-    return sc is not None and sc.kind == "mate" and mate_sign(sc) == 0
 
 
 def choose_score(rec: PlyRecord, unit: Literal["internal", "cp"], select: str = "maxabs",
@@ -2292,11 +1105,9 @@ def choose_score(rec: PlyRecord, unit: Literal["internal", "cp"], select: str = 
     (食い違いで書き出さない。このとき評価値は None)。評価値が 1 つもなければ None。
 
     drop_unconfirmed_mates (既定 True): 確定しない詰み (is_unconfirmed_mate) を、どの select でも候補から外す。
-    以前は mean でこれを ±31xxx として勝率平均に入れていたため、候補がすべて確定しない詰みだと
-    平均が上限 1 - 1e-12 に張り付き、±(scale × 27.63) という一定値 (scale≈372 なら ±10282) が
-    書き出されていた。その局面は負けた側の手番にも付き、学習の教師として矛盾する。
+    勝ちの根拠にならない値なのに ±31xxx として扱うと、負けた側の手番にも勝ちの評価値が付くことがあるため。
     外した結果、候補が 1 つも残らなければ (None, "unconfirmed_mate") を返し、局面は書き出さない。
-    False にすると以前と同じ動作になる (--keep-unconfirmed-mates)。
+    False (--keep-unconfirmed-mates) なら候補に残す。
     """
     factors = factor if isinstance(factor, tuple) else (factor, factor)
     by = rec.analysis_by + [rec.turn] * (len(rec.analyses) - len(rec.analysis_by))
@@ -2342,13 +1153,31 @@ def choose_score(rec: PlyRecord, unit: Literal["internal", "cp"], select: str = 
     return best
 
 
+def score_to_write(rec: PlyRecord, cfg: argparse.Namespace) -> tuple[int | None, str | None, bool]:
+    """PSV に書く評価値を決める。戻り値は (評価値, 採用元, この局面を書き出すか)。
+
+    評価値が決まらない局面と、--min-ply / --skip-in-check / --skip-mate-scores に当たる局面は書き出さない。
+    """
+    chosen = choose_score(rec, cfg.score_unit, cfg.score_select, cfg.score_mean_scale, cfg.mate_conflict,
+                          cfg.score_factors, not cfg.keep_unconfirmed_mates)
+    if chosen is None:
+        return None, None, False
+    v, source = chosen
+    write = (v is not None and rec.game_ply >= cfg.min_ply and not (cfg.skip_in_check and rec.in_check)
+             and not (cfg.skip_mate_scores and abs(v) >= VALUE_MATE_IN_MAX_PLY))
+    return v, source, write
+
+
+def pack_psv(rec: PlyRecord, score: int, result: int) -> bytes:
+    return PSV_STRUCT.pack(rec.psfen, score, rec.move16, min(rec.game_ply, 0xFFFF), result, 0)
+
+
 def game_to_psv(game: Game, cfg: argparse.Namespace) -> tuple[list[bytes], list[dict]]:
     assert game.result is not None
     rows = []
     details = []
     for rec in game.records:
-        chosen = choose_score(rec, cfg.score_unit, cfg.score_select, cfg.score_mean_scale, cfg.mate_conflict,
-                              cfg.score_factors, not cfg.keep_unconfirmed_mates)
+        score, source, write = score_to_write(rec, cfg)
         detail = {
             "ply": rec.game_ply,
             "move": rec.move_usi,
@@ -2356,9 +1185,9 @@ def game_to_psv(game: Game, cfg: argparse.Namespace) -> tuple[list[bytes], list[
             # (kifu_convert.py などは "play" を "cp 123" / "mate 5" の形として読むため)
             "play": str(rec.play) if rec.play and rec.play.kind != "psv" else None,
             "analyses": [str(sc) if sc else None for sc in rec.analyses],
-            "score": chosen[0] if chosen else None,
-            "from": chosen[1] if chosen else None,
-            "written": False,
+            "score": score,
+            "from": source,
+            "written": write,
             "time_ms": rec.elapsed_ms,
         }
         if cfg.separate_engines:
@@ -2368,30 +1197,12 @@ def game_to_psv(game: Game, cfg: argparse.Namespace) -> tuple[list[bytes], list[
         if rec.play is not None and rec.play.kind == "psv":
             detail["input_score"] = int(rec.play.raw)
         details.append(detail)
-        if chosen is None or chosen[0] is None:
+        if not write:
             continue
-        if rec.game_ply < cfg.min_ply:
-            continue
-        if cfg.skip_in_check and rec.in_check:
-            continue
-        if cfg.skip_mate_scores and abs(chosen[0]) >= VALUE_MATE_IN_MAX_PLY:
-            continue
-        if game.result.winner is None:
-            result = 0
-        else:
-            result = 1 if game.result.winner == rec.turn else -1
-        rows.append(PSV_STRUCT.pack(rec.psfen, chosen[0], rec.move16, min(rec.game_ply, 0xFFFF), result, 0))
-        detail["written"] = True
+        assert score is not None
+        winner = game.result.winner
+        rows.append(pack_psv(rec, score, 0 if winner is None else (1 if winner == rec.turn else -1)))
     return rows, details
-
-
-def board_hcp(board: "Board") -> bytes:
-    """局面の HuffmanCodedPos (32 bytes)。"""
-    if isinstance(board, CshogiPosition):
-        buf = np.zeros(1, dtype=cshogi.HuffmanCodedPos)
-        board.b.to_hcp(buf)
-        return buf.tobytes()
-    return position_hcp(board)
 
 
 def game_to_pack(game: Game, details: list[dict], cfg: argparse.Namespace) -> bytes:
@@ -2427,146 +1238,97 @@ def scan_pack(path: Path) -> tuple[int, int]:
     """.pack を先頭から読み、(完全な対局の数, 最後の完全な対局の直後の byte 位置) を返す。
 
     指し手は 4 bytes (move u16 + eval i16) ずつ並び、その先頭の u16 が from == to なら終局マーカー
-    (cshogi の move16 では、ふつうの指し手の from と to は必ず違う)。numpy があれば 1 局ずつまとめて探す。
+    (cshogi の move16 では、ふつうの指し手の from と to は必ず違う)。
     """
     data = path.read_bytes()
     size = len(data)
-    try:
-        import numpy as _np
-    except ImportError:
-        _np = None
-    arr = _np.frombuffer(data, dtype=_np.uint8) if _np is not None else None
-    games = 0
-    p = 0
-    while p < size:
-        flag = data[p]
-        if flag not in (0, 1):
-            break
-        q = p + 1 + (34 if flag == 0 else 0)
-        end = -1
-        while q + 3 <= size:
-            if arr is not None and size - q >= 8:
-                n = min(4 * 512, size - q) // 4 * 4
-                u = arr[q:q + n].view("<u2")[::2].astype(_np.int32)
-                hit = _np.flatnonzero((u & 0x7F) == ((u >> 7) & 0x7F))
-                if hit.size == 0:
-                    q += n
-                    continue
+    arr = np.frombuffer(data, dtype=np.uint8)
+    games = p = 0
+    while p < size and data[p] in (0, 1):
+        q = p + 1 + (34 if data[p] == 0 else 0)
+        while True:
+            n = min(4 * 512, size - q) // 4 * 4
+            u = arr[q:q + n].view("<u2")[::2].astype(np.int32) if n > 0 else np.zeros(0, np.int32)
+            hit = np.flatnonzero((u & 0x7F) == ((u >> 7) & 0x7F))
+            if hit.size:
                 q += 4 * int(hit[0])
-            if q + 3 > size:  # マーカーか終局理由が途中で切れている
                 break
-            m16 = data[q] | (data[q + 1] << 8)
-            if (m16 & 0x7F) == ((m16 >> 7) & 0x7F):
-                end = q + 3
+            q += max(n, 0)
+            if n <= 0:  # 残りは 3 bytes 以下 (最後の対局の終局マーカー + 終局理由)
                 break
-            q += 4
-        if end < 0:
+        if q + 3 > size:  # 途中で切れている
             break
-        p = end
+        m16 = data[q] | (data[q + 1] << 8)
+        if (m16 & 0x7F) != ((m16 >> 7) & 0x7F):
+            break
+        p = q + 3
         games += 1
     return games, p
 
 
+PACK_GAME_MAX = 1 << 16  # .pack の 1 局の大きさの上限の目安 (約 16,000 手)
+
+
 def repair_pack(path: Path) -> int:
-    """--pack-out の最後の対局が途中で切れていれば取り除く。完全な対局の数を返す。"""
+    """--pack-out の最後の対局が途中で切れていれば取り除く。完全な対局の数を返す。
+
+    読めない部分が 1 局より大きければ、.pack ではないか途中が壊れているので、触らずに止める。
+    """
     if not path.exists():
         return 0
     games, good = scan_pack(path)
     size = path.stat().st_size
     if good != size:
+        if size - good > PACK_GAME_MAX or (games == 0 and common.looks_like_psv(path)):
+            raise SystemExit(f"{path} は .pack ではないか、途中が壊れています (先頭から {games:,} 局、{good:,} バイトまで読めました。"
+                             f"全体は {size:,} バイト)。--pack-out の指定を確かめてください")
         log.warning("%s の末尾 %d bytes は途中で切れた対局なので取り除きます", path, size - good)
         with open(path, "r+b") as f:
             f.truncate(good)
     return games
 
 
-def sample_result(v: int, scale: float, rng: random.Random) -> int:
-    """枝分かれ局面の勝敗欄。本当の勝敗はないので、評価値の勝率 σ(v / scale) で勝ち (1) / 負け (-1) を引く。
+def children_to_psv(children: Iterable[tuple[PlyRecord, dict]], cfg: argparse.Namespace, scale: float,
+                    rng: random.Random) -> tuple[list[bytes], list[dict], list[int]]:
+    """枝分かれ局面・別の最善手の局面を PSV にする。本当の勝敗はないので、評価値の勝率で引く (sample_result)。
 
-    期待値が σ(v / scale) になるので、学習の λ (勝敗を混ぜる割合) によらず目標が評価値の勝率からずれない
-    (引き分け 0 を入れると、λ の分だけ勝率 50% の方に引っぱられる)。詰みと優等局面 / 劣等局面は符号で決める。
+    children: (局面, 棋譜に書く、その種類だけの項目)。戻り値は (PSV の行, 棋譜用の詳細, 書き出した局面のバケット)。
     """
-    if abs(v) >= VALUE_SUPERIOR:
-        return 1 if v > 0 else -1
-    return 1 if rng.random() < sigmoid(v / scale) else -1
+    rows: list[bytes] = []
+    details: list[dict] = []
+    buckets: list[int] = []
+    for rec, detail in children:
+        score, _, write = score_to_write(rec, cfg)
+        detail |= {
+            "analyses": [str(sc) if sc else None for sc in rec.analyses],
+            "best": rec.move_usi,
+            "score": score,
+            "result": None,
+            # "written" ではなく "psv" にする (psv_check / psv_drop_maxmoves は行の中の "written": true を数えて
+            # 本筋の PSV の局面数と突き合わせるので、この分が数えられないように)
+            "psv": write,
+        }
+        details.append(detail)
+        if write:
+            assert score is not None
+            detail["result"] = sample_result(score, scale, rng)
+            rows.append(pack_psv(rec, score, detail["result"]))
+            buckets.append(rec.bucket)
+    return rows, details, buckets
 
 
 def branches_to_psv(branches: list[BranchRecord], cfg: argparse.Namespace,
                     rng: random.Random) -> tuple[list[bytes], list[dict], list[int]]:
-    """枝分かれ局面を PSV にする。戻り値は (PSV の行, 棋譜用の詳細, 書き出した局面のバケット)。"""
-    rows: list[bytes] = []
-    details: list[dict] = []
-    buckets: list[int] = []
-    for br in branches:
-        rec = br.rec
-        chosen = choose_score(rec, cfg.score_unit, cfg.score_select, cfg.score_mean_scale, cfg.mate_conflict,
-                              cfg.score_factors, not cfg.keep_unconfirmed_mates)
-        detail = {
-            "parent_ply": br.parent.game_ply,
-            "move": br.move_usi,
-            "kind": br.kind,
-            "diff": br.diff,
-            "ply": rec.game_ply,
-            "bucket": rec.bucket,
-            "analyses": [str(sc) if sc else None for sc in rec.analyses],
-            "best": rec.move_usi,
-            "score": chosen[0] if chosen else None,
-            "result": None,
-            # "written" ではなく "psv" にする (psv_check / psv_drop_maxmoves は行の中の "written": true を数えて
-            # 本筋の PSV の局面数と突き合わせるので、枝の分が数えられないように)
-            "psv": False,
-        }
-        details.append(detail)
-        if chosen is None or chosen[0] is None:
-            continue
-        v = chosen[0]
-        if rec.game_ply < cfg.min_ply:
-            continue
-        if cfg.skip_in_check and rec.in_check:
-            continue
-        if cfg.skip_mate_scores and abs(v) >= VALUE_MATE_IN_MAX_PLY:
-            continue
-        result = sample_result(v, cfg.branch_result_scale, rng)
-        rows.append(PSV_STRUCT.pack(rec.psfen, v, rec.move16, min(rec.game_ply, 0xFFFF), result, 0))
-        detail["result"] = result
-        detail["psv"] = True
-        buckets.append(rec.bucket)
-    return rows, details, buckets
+    return children_to_psv(((br.rec, {"parent_ply": br.parent.game_ply, "move": br.move_usi, "kind": br.kind, "diff": br.diff,
+                                      "ply": br.rec.game_ply, "bucket": br.rec.bucket}) for br in branches),
+                           cfg, cfg.branch_result_scale, rng)
 
 
 def betters_to_psv(betters: list[BetterRecord], cfg: argparse.Namespace,
                    rng: random.Random) -> tuple[list[bytes], list[dict]]:
-    """別の最善手の局面 (--output-better) を PSV にする。戻り値は (PSV の行, 棋譜用の詳細)。"""
-    rows: list[bytes] = []
-    details: list[dict] = []
-    for bt in betters:
-        rec = bt.rec
-        chosen = choose_score(rec, cfg.score_unit, cfg.score_select, cfg.score_mean_scale, cfg.mate_conflict,
-                              cfg.score_factors, not cfg.keep_unconfirmed_mates)
-        detail = {
-            "parent_ply": bt.parent.game_ply,
-            "played": bt.parent.move_usi,
-            "move": bt.move_usi,
-            "ply": rec.game_ply,
-            "analyses": [str(sc) if sc else None for sc in rec.analyses],
-            "best": rec.move_usi,
-            "score": chosen[0] if chosen else None,
-            "result": None,
-            "psv": False,  # "written" にしない (psv_check などが本筋の局面数と突き合わせるため。枝分かれ局面と同じ)
-        }
-        details.append(detail)
-        if chosen is None or chosen[0] is None:
-            continue
-        v = chosen[0]
-        if cfg.skip_in_check and rec.in_check:
-            continue
-        if cfg.skip_mate_scores and abs(v) >= VALUE_MATE_IN_MAX_PLY:
-            continue
-        result = sample_result(v, cfg.better_result_scale, rng)
-        rows.append(PSV_STRUCT.pack(rec.psfen, v, rec.move16, min(rec.game_ply, 0xFFFF), result, 0))
-        detail["result"] = result
-        detail["psv"] = True
-    return rows, details
+    return children_to_psv(((bt.rec, {"parent_ply": bt.parent.game_ply, "played": bt.parent.move_usi, "move": bt.move_usi,
+                                      "ply": bt.rec.game_ply}) for bt in betters),
+                           cfg, cfg.better_result_scale, rng)[:2]
 
 
 # ---------------------------------------------------------------------------
@@ -2577,6 +1339,36 @@ def betters_to_psv(betters: list[BetterRecord], cfg: argparse.Namespace,
 def input_progress_path(output: Path) -> Path:
     """--input-psv の進み具合のファイル (出力 PSV と同じフォルダ)。"""
     return output.with_name(output.name + ".input-progress.json")
+
+
+def selfplay_progress_path(output: Path) -> Path:
+    """自己対局の進み具合のファイル (出力 PSV と同じフォルダ)。"""
+    return output.with_name(output.name + ".selfplay-progress.json")
+
+
+def output_paths(cfg: argparse.Namespace) -> dict[str, Path]:
+    """出力ファイル。1 局ごとに、この順に書く。"""
+    paths = {"output": cfg.output, "pack": cfg.pack_out, "branch": cfg.output_branch, "better": cfg.output_better,
+             "kifu": cfg.kifu_out}
+    return {k: v for k, v in paths.items() if v is not None}
+
+
+def check_output_files(cfg: argparse.Namespace) -> None:
+    """出力ファイルの指定を、触る前に確かめる: 入力や別の出力と同じファイル、違う形式のファイルなら止める。"""
+    paths = output_paths(cfg)
+    common.check_outputs([*paths.values(), cfg.engine_log], [*cfg.input_psv, cfg.startpos_file], force=True)
+    options = {"output": "--output", "branch": "--output-branch", "better": "--output-better", "kifu": "--kifu-out"}
+    for key, option in options.items():
+        path = paths.get(key)
+        if path is None or not path.exists() or path.stat().st_size < common.RECORD:
+            continue
+        if key == "kifu":
+            with open(path, "rb") as f:
+                ok, what = f.read(1) == b"{", "棋譜 (JSONL)"
+        else:
+            ok, what = common.looks_like_psv(path), "PSV"
+        if not ok:
+            raise SystemExit(f"{path} は {what} ではないようなので、追記せずに止めます。{option} の指定を確かめてください")
 
 
 def repair_psv(path: Path) -> None:
@@ -2622,50 +1414,205 @@ def repair_jsonl(path: Path) -> None:
 def trim_orphan_game(psv: Path, kifu: Path) -> None:
     """前回の実行が PSV に 1 局を書いた後、JSONL に書く前に止まっていたら、その局を PSV から取り除く。
 
-    そのまま追記すると、その局が PSV の途中に JSONL のない局として残り、psv_check.py --kifu や
-    psv_drop_maxmoves.py --kifu の突き合わせが合わなくなる。PSV の最後の局の局面数が JSONL の最後の局と合わず、
-    1 つ前の局の局面数と合うときだけ取り除く (どちらとも合わなければ警告だけ出して何もしない)。
+    進み具合のファイル (OutputFiles) がないとき (前の版で作った出力など) だけ使う。最後の数百局の局面数の並びを
+    突き合わせて、PSV の最後の 1 局だけが JSONL にないときに取り除く。
     """
-    if not psv.exists() or not kifu.exists() or kifu.stat().st_size == 0:
+    if not psv.exists() or not kifu.exists():
         return
-    rs = PSV_STRUCT.size
-    n = psv.stat().st_size // rs
-    if n == 0:
+    lines, whole = tail_lines(kifu)
+    js_len = np.array([c for ln in lines if (c := ln.count(b'"written": true'))], dtype=np.int64)
+    total = psv.stat().st_size // common.RECORD
+    if not len(js_len) or not total:
         return
-    w = None  # JSONL の最後の (局面を書き出した) 局の局面数
-    with open(kifu, "rb") as f:
+    first = 0 if whole else max(0, total - int(js_len.sum()) - 8192)  # JSONL より少し前から読む
+    ply = common.plies_of(common.open_records(psv, total)[first:])
+    starts = np.flatnonzero(common.is_game_start(ply, None if first == 0 else 0xFFFF))
+    if first:
+        starts = starts[1:]  # 途中から読んだ最初の局は、始まりが分からない
+    lens = np.diff(np.append(starts, len(ply)))
+    al = common.align_games(lens, js_len)
+    if len(al.js) and al.js[-1] == len(js_len) - 1:
+        extra = len(al.lens) - 1 - int(al.psv[-1])
+        if extra == 0:
+            return
+        if extra == 1:
+            last = int(al.lens[-1])
+            log.warning("%s の最後の 1 局 (%d 局面) は %s に棋譜がありません (前回、PSV を書いた後に止まった局)。"
+                        "PSV と JSONL を揃えるため取り除きます", psv, last, kifu)
+            with open(psv, "r+b") as f:
+                f.truncate((total - last) * common.RECORD)
+            return
+    log.warning("%s の最後の方の対局が %s と合いません。別の生成のファイルでなければ psv_check.py --kifu で確かめてください",
+                psv, kifu)
+
+
+def tail_lines(path: Path, tail_bytes: int = 8 << 20) -> tuple[list[bytes], bool]:
+    """ファイルの最後の方の行 (途中から読んだ最初の行は除く) と、全体を読んだかどうか。"""
+    with open(path, "rb") as f:
         size = f.seek(0, os.SEEK_END)
-        f.seek(max(0, size - (8 << 20)))
+        f.seek(max(0, size - tail_bytes))
         lines = f.read().split(b"\n")
-    for ln in reversed(lines[1:] if size > (8 << 20) else lines):
-        c = ln.count(b'"written": true')
-        if c:
-            w = c
-            break
-    if w is None:
-        return
-    k = min(n, 8192)
-    with open(psv, "rb") as f:
-        f.seek((n - k) * rs)
-        buf = f.read(k * rs)
-    ply = [int.from_bytes(buf[t * rs + 36:t * rs + 38], "little") for t in range(k)]
-    starts = [t for t in range(1, k) if ply[t] <= ply[t - 1]]
-    if k == n:
-        starts.insert(0, 0)
-    if not starts:
-        return
-    last = k - starts[-1]
-    if last == w:
-        return
-    prev = starts[-1] - starts[-2] if len(starts) >= 2 else None
-    if prev == w:
-        log.warning("%s の最後の 1 局 (%d 局面) は %s に棋譜がありません (前回、PSV を書いた後に止まった局)。"
-                    "PSV と JSONL を揃えるため取り除きます", psv, last, kifu)
-        with open(psv, "r+b") as f:
-            f.truncate((n - last) * rs)
-    else:
-        log.warning("%s の最後の局 (%d 局面) が %s の最後の局 (%d 局面) と合いません。別の生成のファイルでなければ "
-                    "psv_check.py --kifu で確かめてください", psv, last, kifu, w)
+    return (lines[1:], False) if size > tail_bytes else (lines, True)
+
+
+class OutputFiles:
+    """出力ファイル一式 (--output / --pack-out / --output-branch / --output-better / --kifu-out) の追記と、再開。
+
+    1 局分を書き終えるたびに、各ファイルの大きさと最後の数十バイトを、進み具合のファイル (JSON) に保存する。
+    次に起動したときに記録より大きいファイルがあれば、1 局の途中で止まったということなので、すべてのファイルを記録の
+    大きさに戻す。最後の数十バイトは、差し替えられたファイルを切り詰めないように、同じファイルかを確かめるのに使う。
+
+    strict (--input-psv): どこまで解析したかの記録でもあるので、ファイルと合わなければ止める。停電で最後の記録が
+      失われたときのために、1 分ごとにディスクへ書き込んだ控え (.bak) も使う。
+    strict でない (自己対局): 合わなければ、記録を使わずに今のファイルの続きに追記する。
+    """
+
+    TAIL = 64
+    BACKUP_SEC = 60.0
+
+    def __init__(self, paths: dict[str, Path], progress: Path, strict: bool) -> None:
+        self.paths = paths
+        self.progress = progress
+        self.backup = progress.with_name(progress.name + ".bak")
+        self.strict = strict
+        self.files: dict[str, IO[bytes]] = {}
+        self.sizes: dict[str, int] = {}
+        self.tails: dict[str, bytes] = {}
+        self.last_backup = time.monotonic()
+
+    def load(self) -> dict | None:
+        """前回の記録を読む (今のファイルと合うものだけ)。合う記録がなければ None。"""
+        if not self.progress.exists():
+            self.backup.unlink(missing_ok=True)  # 記録を消してやり直すときに、古い控えを使わない
+            return None
+        problems = []
+        for path in (self.progress, self.backup) if self.strict else (self.progress,):
+            if not path.exists():
+                continue
+            try:
+                state = json.loads(path.read_text(encoding="utf-8"))
+                records = self._records(state)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                problems.append(f"{path} を読めません: {e}")
+                continue
+            if (problem := self._mismatch(records)) is None:
+                if problems:
+                    log.warning("%s。代わりに控え %s から続けます", problems[0], path)
+                return state
+            problems.append(problem)
+        if problems and self.strict:
+            raise SystemExit(f"前回の続きから再開できません。{problems[0]}")
+        if problems:
+            log.warning("前回の記録 (%s) は使わずに、今のファイルの続きに追記します。%s", self.progress, problems[0])
+        return None
+
+    @staticmethod
+    def _records(state: dict) -> dict[str, dict]:
+        """出力の種類 → {"name", "size", "tail"}。前の版の記録 ("sizes") は大きさだけ。"""
+        if "files" in state:
+            return {k: {"name": str(v["name"]), "size": int(v["size"]), "tail": bytes.fromhex(v["tail"])}
+                    for k, v in state["files"].items()}
+        return {k: {"size": int(v)} for k, v in state["sizes"].items()}
+
+    def _mismatch(self, records: dict[str, dict]) -> str | None:
+        """記録と今のファイルが合わなければ、その理由。"""
+        for key, path in self.paths.items():
+            rec = records.get(key)
+            if rec is None or rec.get("name", path.name) != path.name:
+                continue
+            have = path.stat().st_size if path.exists() else 0
+            want = rec["size"]
+            if have < want:
+                return (f"{path} が前回の記録 ({want:,} バイト) より短くなっています ({have:,} バイト)。"
+                        "出力を動かしたり消したりしていないか確かめてください")
+            if have and "tail" in rec and self._read_tail(path, want) != rec["tail"]:
+                return f"{path} の中身が前回の記録と違います (別のファイルに差し替えていませんか)"
+            if not self.strict and have - want and not self._is_one_game(key, path, want):
+                return f"{path} に、前回の記録の後に 1 局より多く追記されています"
+        return None
+
+    def _read_tail(self, path: Path, size: int) -> bytes:
+        with open(path, "rb") as f:
+            f.seek(max(0, size - self.TAIL))
+            return f.read(min(size, self.TAIL))
+
+    @staticmethod
+    def _is_one_game(key: str, path: Path, size: int) -> bool:
+        """size より後ろが、書きかけの 1 局 (かそれより少ない) とみてよいか。"""
+        limit = {"kifu": 64 << 20, "pack": PACK_GAME_MAX}.get(key, 1 << 20)
+        with open(path, "rb") as f:
+            f.seek(size)
+            data = f.read(limit + 1)
+        if len(data) > limit:
+            return False
+        if key == "kifu":
+            return data.count(b"\n") <= 1
+        if key == "output":
+            recs = np.frombuffer(data[:len(data) // common.RECORD * common.RECORD], dtype=np.uint8).reshape(-1, common.RECORD)
+            return int(common.is_game_start(common.plies_of(recs), None).sum()) <= 1
+        return True
+
+    def rollback(self, state: dict) -> None:
+        """記録の大きさより後ろ (途中まで書いた対局) を切り詰める。"""
+        records = self._records(state)
+        for key, path in self.paths.items():
+            rec = records.get(key)
+            have = path.stat().st_size if path.exists() else 0
+            if rec is None or rec.get("name", path.name) != path.name:
+                if have:
+                    log.warning("%s は前回の記録にありません (前回は出力していないファイル)。そのまま追記します", path)
+            elif have > rec["size"]:
+                log.warning("%s の末尾 %d バイトは、前回の終わりに途中まで書いた対局の分なので切り詰めます", path, have - rec["size"])
+                with open(path, "r+b") as f:
+                    f.truncate(rec["size"])
+
+    def repair(self) -> int:
+        """書きかけの末尾を切り落とす (記録がなくても、続きに追記できるようにする)。.pack にある対局の数を返す。"""
+        for key in ("output", "branch", "better"):
+            if key in self.paths:
+                repair_psv(self.paths[key])
+        if "kifu" in self.paths:
+            repair_jsonl(self.paths["kifu"])
+        return repair_pack(self.paths["pack"]) if "pack" in self.paths else 0
+
+    def open(self) -> None:
+        for key, path in self.paths.items():
+            self.sizes[key] = path.stat().st_size if path.exists() else 0
+            self.tails[key] = self._read_tail(path, self.sizes[key]) if self.sizes[key] else b""
+            self.files[key] = open(path, "ab")
+
+    def write(self, key: str, data: bytes) -> None:
+        f = self.files[key]
+        f.write(data)
+        f.flush()
+        self.sizes[key] += len(data)
+        self.tails[key] = (self.tails[key] + data[-self.TAIL:])[-self.TAIL:]
+
+    def save(self, extra: dict) -> None:
+        """1 局を書き終えた印を付ける。extra は一緒に記録するもの。"""
+        state = {"version": 2, **extra,
+                 "files": {k: {"name": p.name, "size": self.sizes[k], "tail": self.tails[k].hex()} for k, p in self.paths.items()}}
+        try:
+            common.save_json(self.progress, state, sync=False)
+            if self.strict and time.monotonic() - self.last_backup >= self.BACKUP_SEC:
+                for f in self.files.values():
+                    os.fsync(f.fileno())
+                common.save_json(self.backup, state)
+                self.last_backup = time.monotonic()
+        except PermissionError as e:
+            # 前の記録のまま続ける (再開したときに、その後の対局をやり直すだけで、出力は壊れない)
+            log.warning("進み具合のファイル %s を更新できませんでした: %s", self.progress, e)
+
+    def close(self) -> bool:
+        """閉じる。書き込みに失敗した後 (ディスクがいっぱいなど) は close でも同じエラーになるので、残りは閉じて False を返す。"""
+        ok = True
+        for f in self.files.values():
+            try:
+                f.close()
+            except OSError as e:
+                log.error("%s を閉じるときに書き込みに失敗しました: %s", f.name, e)
+                ok = False
+        return ok
 
 
 def fmt_duration(sec: float) -> str:
@@ -2693,13 +1640,7 @@ def last_game_number(path: Path) -> int | None:
     """
     if not path.exists():
         return None
-    tail_bytes = 8 << 20
-    with open(path, "rb") as f:
-        size = f.seek(0, os.SEEK_END)
-        f.seek(max(0, size - tail_bytes))
-        lines = f.read().split(b"\n")
-    if size > tail_bytes:
-        lines = lines[1:]  # 途中から読んだ最初の行は欠けている
+    lines, _ = tail_lines(path)
     best: int | None = None
     for ln in lines:
         if not ln.strip():
@@ -2717,32 +1658,32 @@ class HashSet64:
     """64 bit の整数 (hash() の値) の集合。序盤の種類を数えるのに使う。
 
     100 万局を超えると Python の set では 1 要素あたり約 70 バイト (170 万局で約 120 MB) になるので、
-    numpy があれば、並べた int64 の配列 (1 要素 8 バイト) と、最近加えた分の小さな set に分けて持つ。
+    並べた int64 の配列 (1 要素 8 バイト) と、最近加えた分の小さな set に分けて持つ。
     """
 
     MERGE = 1 << 16  # 最近加えた分がこの数になったら配列にまとめる
 
     def __init__(self) -> None:
         self.recent: set[int] = set()
-        self.sorted = np.zeros(0, dtype=np.int64) if cshogi is not None else None
+        self.sorted = np.zeros(0, dtype=np.int64)
 
     def add(self, h: int) -> bool:
         """h を加える。新しく加えたら True、すでにあったら False。"""
         if h in self.recent:
             return False
         a = self.sorted
-        if a is not None and len(a):
+        if len(a):
             i = int(np.searchsorted(a, h))
             if i < len(a) and int(a[i]) == h:
                 return False
         self.recent.add(h)
-        if a is not None and len(self.recent) >= self.MERGE:
+        if len(self.recent) >= self.MERGE:
             self.sorted = np.union1d(a, np.fromiter(self.recent, dtype=np.int64, count=len(self.recent)))
             self.recent.clear()
         return True
 
     def __len__(self) -> int:
-        return len(self.recent) + (len(self.sorted) if self.sorted is not None else 0)
+        return len(self.recent) + len(self.sorted)
 
 
 class Shared:
@@ -2771,108 +1712,70 @@ class Shared:
         self.in_flight = 0  # いま指している対局の数 (予想完了時刻で「半分終わった」とみなす)
         self.stop = threading.Event()
         self.failed = False  # エラーで止まったか (終了コードに使う)
+        self.closed = False  # もう書かない (2 回目の Ctrl+C で、進行中の対局を捨てるとき)
         self.input_mode = bool(cfg.input_psv)
+        self.files = OutputFiles(output_paths(cfg), (input_progress_path if self.input_mode else selfplay_progress_path)(cfg.output),
+                                 strict=self.input_mode)
+        state = self.files.load()
         if self.input_mode:
-            self._init_input()  # 出力ファイルを前回の進み具合の保存時の大きさに戻すので、開く前に行う
-        repair_psv(cfg.output)
+            self._init_input(state)
+        if state is not None:
+            self.files.rollback(state)
+        self.pack_games = self.files.repair()
+        if self.pack_games:
+            log.info("%s には %d 局あります。続きに追記します", cfg.pack_out, self.pack_games)
         if cfg.kifu_out:
-            repair_jsonl(cfg.kifu_out)
-            if not self.input_mode:  # --input-psv では進み具合のファイルで正確に切り詰めてある
+            if state is None and not self.input_mode:
                 trim_orphan_game(cfg.output, cfg.kifu_out)
+            # 追記するときは局番号を前回の続きから振る (KIF のファイル名が重ならず、ランダム序盤も前回と変わる)
+            last = last_game_number(cfg.kifu_out)
+            if last is not None:
+                self.next_game = last + 1
         self.existing_records = cfg.output.stat().st_size // PSV_STRUCT.size if cfg.output.exists() else 0
-        self.out = open(cfg.output, "ab")
+        self.files.open()
         # 枝分かれ局面 (--output-branch)。本筋とは別のファイルに書く (test 用に分ける PSV に混ざらないように)
-        self.branch_out = None
         self.branch_positions = 0
         self.branch_parents = 0  # 枝を 1 つ以上書き出した親局面の数
         self.branch_kinds = {"multipv": 0, "king": 0}
         self.branch_buckets = [0] * 9  # 書き出した枝分かれ局面のバケット別の数
         self.main_buckets = [0] * 9  # 本筋で書き出した局面のバケット別の数 (比べる用)
-        if cfg.output_branch:
-            repair_psv(cfg.output_branch)
-            self.branch_out = open(cfg.output_branch, "ab")
         # 別の最善手の局面 (--output-better)
-        self.better_out = None
         self.better_positions = 0
         self.better_checked = [0] * len(BETTER_BANDS)
         self.better_differed = [0] * len(BETTER_BANDS)
-        if cfg.output_better:
-            repair_psv(cfg.output_better)
-            self.better_out = open(cfg.output_better, "ab")
-        if cfg.kifu_out:
-            repair_jsonl(cfg.kifu_out)
-            # 追記するときは局番号を前回の続きから振る (KIF のファイル名が重ならず、ランダム序盤も前回と変わる)
-            last = last_game_number(cfg.kifu_out)
-            if last is not None:
-                self.next_game = last + 1
-        self.kifu = open(cfg.kifu_out, "a", encoding="utf-8") if cfg.kifu_out else None
-        # 対局単位の棋譜 (--pack-out)。再開するときは途中で切れた最後の対局を取り除いてから追記する
-        self.pack = None
-        self.pack_games = 0
-        if cfg.pack_out:
-            existing = repair_pack(cfg.pack_out)
-            if existing:
-                log.info("%s には %d 局あります。続きに追記します", cfg.pack_out, existing)
-            self.pack = open(cfg.pack_out, "ab")
         self.io_log = open(cfg.engine_log, "a", encoding="utf-8") if cfg.engine_log else None
+        self._save_progress()  # 最初の 1 局を書いている途中で止まっても、始めたときの大きさに戻せるように
         self.t0 = time.monotonic()
 
     # --- --input-psv ---------------------------------------------------------------
 
-    def output_paths(self) -> dict[str, Path]:
-        """進み具合のファイルに大きさを記録する出力ファイル。"""
+    def _init_input(self, state: dict | None) -> None:
+        """前回の進み具合 (state。なければ None) から、入力の続きの位置を決める。"""
         cfg = self.cfg
-        paths = {"output": cfg.output, "branch": cfg.output_branch, "better": cfg.output_better,
-                 "pack": cfg.pack_out, "kifu": cfg.kifu_out}
-        return {k: v for k, v in paths.items() if v is not None}
-
-    def _init_input(self) -> None:
-        """前回の進み具合を読み、出力ファイルを前回の保存時の大きさまで切り詰めて (途中まで書いた対局を消して)、
-        入力の続きの位置から読む準備をする。"""
-        cfg = self.cfg
-        self.progress_file = input_progress_path(cfg.output)
         self.input_files = [{"name": p.name, "size": p.stat().st_size} for p in cfg.input_psv]
         start_record = start_game = 0
         done: dict[int, int] = {}
         self.input_prev = (0, 0)  # 前回までに書き出した (対局数, 局面数)
-        if self.progress_file.exists():
+        if state is not None:
             try:
-                st = json.loads(self.progress_file.read_text(encoding="utf-8"))
-                saved_inputs = st["inputs"]
-                sizes = st["sizes"]
-                start_record, start_game = int(st["offset"]), int(st["done_below"])
-                done = {int(k): int(v) for k, v in st["done"].items()}
-                self.input_prev = (int(st.get("games_done", 0)), int(st.get("positions", 0)))
-            except (OSError, ValueError, KeyError, TypeError) as e:
-                raise SystemExit(f"進み具合のファイル {self.progress_file} を読めません: {e}") from None
+                saved_inputs = state["inputs"]
+                start_record, start_game = int(state["offset"]), int(state["done_below"])
+                done = {int(k): int(v) for k, v in state["done"].items()}
+                self.input_prev = (int(state.get("games_done", 0)), int(state.get("positions", 0)))
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                raise SystemExit(f"進み具合のファイル {self.files.progress} を読めません: {e!r}") from None
             if saved_inputs != self.input_files:
                 raise SystemExit(
-                    f"入力 PSV が前回 ({self.progress_file}) と違います。前回: "
+                    f"入力 PSV が前回 ({self.files.progress}) と違います。前回: "
                     + ", ".join(f"{d['name']} ({d['size']:,} バイト)" for d in saved_inputs)
                     + "。同じ入力で続けるか、別の --output に出力してください")
-            for key, path in self.output_paths().items():
-                have = path.stat().st_size if path.exists() else 0
-                if key not in sizes:
-                    if have:
-                        log.warning("%s は前回の進み具合に記録がありません (前回は出力していないファイル)。"
-                                    "そのまま追記します", path)
-                    continue
-                want = int(sizes[key])
-                if have < want:
-                    raise SystemExit(f"{path} が前回の進み具合の保存時 ({want:,} バイト) より短くなっています "
-                                     f"({have:,} バイト)。出力を動かしたり消したりしていないか確かめてください")
-                if have > want:
-                    log.warning("%s の末尾 %d バイトは、前回の終わりに途中まで書いた対局の分なので切り詰めます",
-                                path, have - want)
-                    with open(path, "r+b") as f:
-                        f.truncate(want)
             log.info("%s から続けます: 対局 %d まで終わっています (入力の %d 局面目から読みます。"
-                     "それより後で終わっている対局 %d)", self.progress_file, start_game, start_record, len(done))
+                     "それより後で終わっている対局 %d)", self.files.progress, start_game, start_record, len(done))
         else:
-            nonempty = [str(p) for p in self.output_paths().values() if p.exists() and p.stat().st_size]
+            nonempty = [str(p) for p in self.files.paths.values() if p.exists() and p.stat().st_size]
             if nonempty and not cfg.input_append:
                 raise SystemExit(
-                    f"出力ファイル {', '.join(nonempty)} はすでに中身がありますが、進み具合のファイル {self.progress_file} "
+                    f"出力ファイル {', '.join(nonempty)} はすでに中身がありますが、進み具合のファイル {self.files.progress} "
                     "がありません。同じ入力を 2 度解析して重ならないよう止めます。追記してよければ --input-append を"
                     "付けてください")
         self.reader = PsvGameReader(cfg.input_psv, start_record, start_game)
@@ -2894,13 +1797,14 @@ class Shared:
                 spec = self.input_retry.popleft()
             else:
                 while True:
-                    spec = next(self.reader, None)
-                    if spec is None:
+                    game = next(self.reader, None)
+                    if game is None:
                         return None
-                    if spec.no not in self.input_done:
+                    if game.no not in self.input_done:
+                        spec = game
                         break
-                    self.input_records_done += len(spec.scores)  # 前回終わった対局
-                    self.input_skipped_records += len(spec.scores)
+                    self.input_records_done += len(game.scores)  # 前回終わった対局
+                    self.input_skipped_records += len(game.scores)
                 rd = self.reader
                 if rd.games >= 200 and rd.records < 2 * rd.games:
                     log.error("入力 PSV の 1 局あたりの局面数が %.2f しかありません。シャッフルした PSV では対局の"
@@ -2914,42 +1818,27 @@ class Shared:
             return spec
 
     def _input_finish(self, no: int) -> None:
-        """対局 no が終わった (書き出した・書き出さなかった) ことを記録し、進み具合を保存する (lock を持って呼ぶ)。"""
+        """対局 no が終わった (書き出した・書き出さなかった) ことを記録する (lock を持って呼ぶ)。"""
         spec = self.input_inflight.pop(no)
         self.input_done[no] = spec.end
         self.input_records_done += len(spec.scores)
         while self.input_done_below in self.input_done:
             self.input_offset = self.input_done.pop(self.input_done_below)
             self.input_done_below += 1
-        self._save_input_progress()
 
-    def _save_input_progress(self) -> None:
-        handles = {"output": self.out, "branch": self.branch_out, "better": self.better_out,
-                   "pack": self.pack, "kifu": self.kifu}
-        state = {
-            "version": 1,
-            "inputs": self.input_files,
-            "done_below": self.input_done_below,
-            "offset": self.input_offset,
-            "done": {str(k): v for k, v in sorted(self.input_done.items())},
-            # 出力は書くたびに flush してあるので、ファイルの大きさが書き終えた対局までの位置
-            "sizes": {k: os.fstat(f.fileno()).st_size for k, f in handles.items() if f is not None},
-            "games_done": self.input_prev[0] + self.games_done,
-            "positions": self.input_prev[1] + self.positions,
-        }
-        tmp = self.progress_file.with_name(self.progress_file.name + ".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        # Windows ではウイルス対策ソフトなどが一瞬ファイルを開いていて置き換えに失敗することがあるので、少し待ってやり直す。
-        # それでも失敗したら前回の進み具合のまま続ける (再開時にその後の対局をもう一度解析するだけで、出力は壊れない)
-        for attempt in range(20):
-            try:
-                os.replace(tmp, self.progress_file)
-                return
-            except PermissionError as e:
-                if attempt == 19:
-                    log.warning("進み具合のファイル %s を更新できませんでした: %s", self.progress_file, e)
-                    return
-                time.sleep(0.05)
+    def _save_progress(self) -> None:
+        """1 局を書き終えるたびに、進み具合を保存する (lock を持って呼ぶ)。"""
+        extra = {}
+        if self.input_mode:
+            extra = {
+                "inputs": self.input_files,
+                "done_below": self.input_done_below,
+                "offset": self.input_offset,
+                "done": {str(k): v for k, v in sorted(self.input_done.items())},
+                "games_done": self.input_prev[0] + self.games_done,
+                "positions": self.input_prev[1] + self.positions,
+            }
+        self.files.save(extra)
 
     def input_summary(self) -> str:
         rd = self.reader
@@ -2988,10 +1877,13 @@ class Shared:
     def finish_unwritten(self, game_no: int | None = None) -> None:
         """書き出さずに終わった対局 (引き分けを書かない設定・開始局面の誤り) を、進み具合に数える。"""
         with self.lock:
+            if self.closed:
+                return
             self.finished += 1
             self.in_flight -= 1
             if self.input_mode and game_no is not None:
                 self._input_finish(game_no)
+                self._save_progress()
 
     def progress(self) -> str:
         """「12,345/1,700,000局 (0.7%) 1,469,050局面 | 残り 6日02:13 (11/19 14:05 完了予定、約 2.02億局面)」の形。
@@ -3049,16 +1941,15 @@ class Shared:
               better: tuple[list[bytes], list[dict], BetterStats] | None = None, t_better: float = 0.0) -> None:
         assert game.result is not None
         with self.lock:
-            self.out.write(b"".join(arr))
-            self.out.flush()
-            if pack is not None and self.pack is not None:
-                self.pack.write(pack)
-                self.pack.flush()
-                self.pack_games += 1
-            if branch is not None and self.branch_out is not None:
-                b_rows, b_details, b_buckets, b_recs = branch
-                self.branch_out.write(b"".join(b_rows))
-                self.branch_out.flush()
+            if self.closed:
+                return
+            write = self.files.write
+            write("output", b"".join(arr))
+            if pack is not None:
+                write("pack", pack)
+            if branch is not None:
+                b_rows, b_details, b_buckets, _ = branch
+                write("branch", b"".join(b_rows))
                 self.branch_positions += len(b_rows)
                 self.branch_parents += len({d["parent_ply"] for d in b_details if d["psv"]})
                 for d in b_details:
@@ -3066,10 +1957,9 @@ class Shared:
                         self.branch_kinds[d["kind"]] += 1
                 for b in b_buckets:
                     self.branch_buckets[b] += 1
-            if better is not None and self.better_out is not None:
+            if better is not None:
                 bt_rows, _, bt_stats = better
-                self.better_out.write(b"".join(bt_rows))
-                self.better_out.flush()
+                write("better", b"".join(bt_rows))
                 self.better_positions += len(bt_rows)
                 for i in range(len(BETTER_BANDS)):
                     self.better_checked[i] += bt_stats.checked[i]
@@ -3077,28 +1967,26 @@ class Shared:
             for rec, d in zip(game.records, details):
                 if d["written"] and rec.bucket >= 0:
                     self.main_buckets[rec.bucket] += 1
-            if self.kifu:
-                rec = {
+            if self.cfg.kifu_out:
+                kifu: dict = {
                     "game": game_no,
                     "position": game.position_cmd(len(game.moves)),
-                    "winner": {BLACK: "black", WHITE: "white"}.get(
-                        game.result.winner, "draw"),  # type: ignore[arg-type]
+                    "winner": "draw" if game.result.winner is None else ("black", "white")[game.result.winner],
                     "reason": game.result.reason,
                     "plies": details,
                 }
                 if branch is not None:
-                    rec["branches"] = branch[1]  # "plies" の後に置く (psv_check の棋譜の読み取りに合わせて)
+                    kifu["branches"] = branch[1]  # "plies" の後に置く (psv_check の棋譜の読み取りに合わせて)
                 if better is not None:
-                    rec["better"] = better[1]  # 別の最善手の局面 ("plies" の後)
+                    kifu["better"] = better[1]  # 別の最善手の局面 ("plies" の後)
                 if self.cfg.time_control_kif:
-                    rec["time_control"] = self.cfg.time_control_kif
+                    kifu["time_control"] = self.cfg.time_control_kif
                 if self.cfg.separate_engines:
                     specs = self.cfg.engine_specs
-                    rec["black_engine"] = specs[game.seat[BLACK]].path.stem  # この局で実際に先手を指したエンジン
-                    rec["white_engine"] = specs[game.seat[WHITE]].path.stem
-                    rec["swapped"] = game.seat != (BLACK, WHITE)
-                self.kifu.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                self.kifu.flush()
+                    kifu["black_engine"] = specs[game.seat[BLACK]].path.stem  # この局で実際に先手を指したエンジン
+                    kifu["white_engine"] = specs[game.seat[WHITE]].path.stem
+                    kifu["swapped"] = game.seat != (BLACK, WHITE)
+                write("kifu", (json.dumps(kifu, ensure_ascii=False) + "\n").encode("utf-8"))
             self.games_done += 1
             if game.opening_key is not None:
                 self.opening_games += 1
@@ -3113,8 +2001,7 @@ class Shared:
             if game.result.reason == "time_loss" and game.result.winner is not None:
                 loser = 1 - game.result.winner
                 self.time_losses[game.seat[loser] if self.cfg.separate_engines else 0] += 1
-            winner = {BLACK: "先手勝ち", WHITE: "後手勝ち"}.get(
-                game.result.winner, "引き分け")  # type: ignore[arg-type]
+            winner = "引き分け" if game.result.winner is None else ("先手勝ち", "後手勝ち")[game.result.winner]
             seating = ""
             if self.cfg.separate_engines:
                 if game.result.winner is None:
@@ -3139,6 +2026,7 @@ class Shared:
             self.unconfirmed_skipped += n_unconf
             if self.input_mode:
                 self._input_finish(game_no)
+            self._save_progress()
             branch_desc = ""
             if branch is not None:
                 branch_desc = f" 枝{len(branch[0])}局面 {t_branch:.1f}s"
@@ -3150,9 +2038,9 @@ class Shared:
                 game_no, worker, seating, game.start_ply + len(game.moves) - 1, winner, game.result.reason, len(arr),
                 adopted, play_desc, t_ana, branch_desc, self.progress(),
             )
-            if self.branch_out is not None and self.games_done % 1000 == 0:
+            if self.cfg.output_branch and self.games_done % 1000 == 0:
                 log.info("%s", self.branch_summary())
-            if self.better_out is not None and self.games_done % 1000 == 0:
+            if self.cfg.output_better and self.games_done % 1000 == 0:
                 log.info("%s", self.better_summary())
 
     def better_summary(self) -> str:
@@ -3176,45 +2064,10 @@ class Shared:
                 f"親 {self.branch_parents:,}局面) バケット別 本筋+枝: " + "  ".join(parts))
 
     def close(self) -> None:
-        # 書き込みに失敗した後 (ディスクがいっぱいなど) は、close の flush でも同じエラーになる。
-        # 1 つのファイルで失敗しても残りは閉じ、エラーとして終わる
-        for f in (self.out, self.branch_out, self.better_out, self.pack, self.kifu, self.io_log):
-            if f is None:
-                continue
-            try:
-                f.close()
-            except OSError as e:
-                log.error("%s を閉じるときに書き込みに失敗しました: %s", f.name, e)
-                self.failed = True
-
-
-def engine_options(cfg: argparse.Namespace, extra: list[str] | None = None) -> list[tuple[str, str]]:
-    """--option に、先後別の --option-black / --option-white (extra) を上書きして USI オプションを作る。"""
-    opts: dict[str, str] = {}
-    for s in [*cfg.option, *(extra or [])]:
-        if "=" not in s:
-            raise SystemExit(f"--option は Name=Value 形式で指定してください: {s!r}")
-        k, v = s.split("=", 1)
-        opts[k.strip()] = v.strip()
-    # 評価値の取り出しを単純にするため MultiPV=1 固定
-    if opts.get("MultiPV", "1") != "1":
-        log.warning("MultiPV は 1 に固定します")
-    opts["MultiPV"] = "1"
-    if "Threads" in opts:
-        raise SystemExit("スレッド数は --option Threads ではなく --threads で指定してください")
-    opts["Threads"] = str(cfg.threads)
-    # 定跡は既定で使わない (全手を探索で指し、評価値も探索値にするため)。
-    # --option BookFile=... や --option USI_OwnBook=true を指定すれば有効になる。
-    opts.setdefault("USI_OwnBook", "false")
-    if opts["USI_OwnBook"].lower() == "false" and "BookFile" not in opts:
-        # やねうら王は USI_OwnBook=false でも isready のたびに BookFile の定跡ファイルを読みに行き、あれば
-        # メモリに丸ごと読み込む (定跡ファイルの大きさだけ、エンジンのプロセスごとにメモリを使う。ファイルがないと
-        # isready のたびに読みに行ってエラーを出す)。
-        # 定跡を使わないなら読み込ませない (指し手・評価値は変わらない)
-        opts["BookFile"] = "no_book"
-    opts.setdefault("MaxMovesToDraw", str(cfg.max_moves))
-    opts.setdefault("ConsiderationMode", "false")
-    return list(opts.items())
+        if not self.files.close():
+            self.failed = True
+        if self.io_log is not None:
+            self.io_log.close()
 
 
 def resolve_engine_specs(cfg: argparse.Namespace) -> dict[int, EngineSpec]:
@@ -3228,12 +2081,25 @@ def resolve_engine_specs(cfg: argparse.Namespace) -> dict[int, EngineSpec]:
         if not path.exists():
             raise SystemExit(f"{ja}エンジンが見つかりません: {path}")
         cwd = (getattr(cfg, f"engine_cwd_{name}") or cfg.engine_cwd or path.parent).resolve()
-        opts = engine_options(cfg, getattr(cfg, f"option_{name}"))
+        opts = engine_options([*cfg.option, *getattr(cfg, f"option_{name}")], cfg.threads, cfg.max_moves)
         # 探索木の局面のファイルの相対パスは、本スクリプトを実行したフォルダから見た位置にする
         # (そのまま渡すとエンジンの作業フォルダから見た位置になる)
         opts = [(k, str(Path(v).resolve()) if k == SAMPLE_FILE_OPT and v else v) for k, v in opts]
         specs[side] = EngineSpec(path, cwd, tuple(opts))
     return specs
+
+
+def check_engines(cfg: argparse.Namespace) -> None:
+    """エンジンを 1 度ずつ起動して、--option と --tree-sample-* に、エンジンの知らないオプションがないかを確かめる。"""
+    checked = set()
+    for side, name in ((BLACK, "black"), (WHITE, "white")):
+        sp: EngineSpec = cfg.engine_specs[side]
+        given = list(parse_options([*cfg.option, *getattr(cfg, f"option_{name}")]))
+        if sample_file_of(sp) is not None:
+            given += [SAMPLE_FILE_OPT, *sample_by_kind(cfg, sp)]
+        if (key := (sp.path, sp.cwd, tuple(given))) not in checked:
+            checked.add(key)
+            check_engine(sp.path, sp.cwd, given, cfg.priority_flags)
 
 
 def check_sampling(cfg: argparse.Namespace) -> list[Path]:
@@ -3252,9 +2118,8 @@ def check_sampling(cfg: argparse.Namespace) -> list[Path]:
             continue
         if not base.parent.is_dir():
             raise SystemExit(f"{SAMPLE_FILE_OPT} のフォルダがありません: {base.parent}")
-        if base.resolve() in {cfg.output.resolve(), *([cfg.output_branch.resolve()] if cfg.output_branch else []),
-                              *([cfg.output_better.resolve()] if cfg.output_better else [])}:
-            raise SystemExit(f"{SAMPLE_FILE_OPT} に --output / --output-branch / --output-better と同じファイルは指定できません")
+        if base.resolve() in {x.resolve() for x in output_paths(cfg).values()}:
+            raise SystemExit(f"{SAMPLE_FILE_OPT} に出力ファイル (--output など) と同じファイルは指定できません")
         rate = dict(sp.options).get(SAMPLE_RATE_OPT, "0")
         try:
             valid = 0.0 <= float(rate) <= 1.0
@@ -3269,9 +2134,7 @@ def check_sampling(cfg: argparse.Namespace) -> list[Path]:
         if not ok:
             log.warning("%sエンジンの %s が %r なので、探索木の局面は集まりません (0 より大きく 1 以下を指定してください)",
                         ja, SAMPLE_RATE_OPT, rate)
-        mode = sample_mode_of(sp)
-        if mode not in ("Random", "DepthLeaf"):
-            raise SystemExit(f"{SAMPLE_MODE_OPT} は Random か DepthLeaf を指定してください: {mode!r}")
+        check_sample_values(dict(sp.options))
         if base not in bases:
             bases.append(base)
     return bases
@@ -3304,11 +2167,6 @@ def report_sampling(cfg: argparse.Namespace) -> None:
         if mode == "DepthLeaf":
             leaf_desc = f", {SAMPLE_PER_SEARCH_OPT}={opts.get(SAMPLE_PER_SEARCH_OPT, '1')}" + "".join(
                 f", {name}={opts.get(name, default)}" for name, default in SAMPLE_LEAF_OPTS)
-            if opts.get("SearchTreeSampleWeight", "Uniform") not in ("Uniform", "Balanced"):
-                raise SystemExit(f"SearchTreeSampleWeight は Uniform か Balanced を指定してください: "
-                                 f"{opts.get('SearchTreeSampleWeight')!r}")
-            if opts.get(SAMPLE_ROOT_OPT, "All") not in ("All", "BestMove"):
-                raise SystemExit(f"{SAMPLE_ROOT_OPT} は All か BestMove を指定してください: {opts.get(SAMPLE_ROOT_OPT)!r}")
         elif any(name in opts for name, _ in SAMPLE_LEAF_OPTS):
             log.warning("%sエンジンの %s は Random なので、%s は使われません", ja, SAMPLE_MODE_OPT,
                         " / ".join(name for name, _ in SAMPLE_LEAF_OPTS if name in opts))
@@ -3334,6 +2192,13 @@ def sample_files(bases: list[Path]) -> list[Path]:
     return out
 
 
+def game_rng(seed: int, salt: int, game_no: int) -> random.Random:
+    """1 局分の乱数。1,000,003 局目からは式を変える (そのままだと、seed + 1 の 0 局目からと同じ乱数になる)。"""
+    if game_no < 1_000_003:
+        return random.Random(seed * 1_000_003 + game_no + salt * 0x9E3779B97F4A7C15)
+    return random.Random(f"{seed}-{salt}-{game_no}")
+
+
 def worker_main(wid: int, shared: Shared, start_lines: list[str]) -> None:
     cfg = shared.cfg
     engine: Engines | None = None
@@ -3355,7 +2220,7 @@ def worker_main(wid: int, shared: Shared, start_lines: list[str]) -> None:
                     log.error("[w%d] エンジンの起動に失敗したため停止します: %s", wid, e)
                     shared.fail()
                     return
-            rng = random.Random(cfg.seed * 1_000_003 + game_no + cfg.seed_salt * 0x9E3779B97F4A7C15)
+            rng = game_rng(cfg.seed, cfg.seed_salt, game_no)
             # --swap-colors: 奇数番の局は --engine-white 側の設定のエンジンが先手を指す
             seat = (WHITE, BLACK) if cfg.swap_colors and cfg.separate_engines and game_no % 2 else (BLACK, WHITE)
             try:
@@ -3448,20 +2313,6 @@ def worker_main(wid: int, shared: Shared, start_lines: list[str]) -> None:
             quit_engines(engine)
 
 
-def expand_input_paths(paths: list[Path]) -> list[Path]:
-    """Windows のコマンドプロンプトは games*.psv を展開しないので、ワイルドカードはここで展開する。"""
-    out: list[Path] = []
-    for p in paths:
-        if not p.exists() and any(ch in str(p) for ch in "*?["):
-            matched = sorted(glob.glob(str(p)))
-            if not matched:
-                raise SystemExit(f"一致するファイルがありません: {p}")
-            out += [Path(m) for m in matched]
-        else:
-            out.append(p)
-    return out
-
-
 def check_input_mode(cfg: argparse.Namespace, start_lines: list[str]) -> None:
     """--input-psv と一緒に使えない設定を確かめる。"""
     if cshogi is None:
@@ -3473,10 +2324,6 @@ def check_input_mode(cfg: argparse.Namespace, start_lines: list[str]) -> None:
         if p.stat().st_size % PSV_STRUCT.size:
             log.warning("%s の大きさが 40 バイトの倍数ではありません。末尾の %d バイトは読みません",
                         p, p.stat().st_size % PSV_STRUCT.size)
-    outs = [x.resolve() for x in (cfg.output, cfg.output_branch, cfg.output_better, cfg.pack_out) if x is not None]
-    for p in cfg.input_psv:
-        if p.resolve() in outs:
-            raise SystemExit(f"入力 PSV と出力ファイルが同じです: {p}")
     if any(x is not None for x in (cfg.play_nodes, cfg.play_time, cfg.play_depth, cfg.play_clock, cfg.play_fischer)):
         raise SystemExit("--input-psv では対局しないので、--play-* は指定しないでください (思考量は --analysis-* で指定する)")
     if (cfg.analysis_nodes, cfg.analysis_time, cfg.analysis_depth) == (None, None, None):
@@ -3534,16 +2381,6 @@ def parse_ply_range(s: str) -> tuple[int, int]:
     return a, b
 
 
-def parse_rescale(s: str) -> tuple[float, float]:
-    try:
-        a, b = (float(x) for x in s.split(":"))
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"S:S2 の形式で指定してください (例 1588:290): {s!r}") from None
-    if not (a > 0 and b > 0 and math.isfinite(a) and math.isfinite(b)):
-        raise argparse.ArgumentTypeError(f"S と S2 は正の値を指定してください: {s!r}")
-    return a, b
-
-
 def parse_clock(s: str) -> tuple[int, int]:
     """'X+Y' (秒、小数可) をミリ秒の (X, Y) にする。"""
     try:
@@ -3555,43 +2392,8 @@ def parse_clock(s: str) -> tuple[int, int]:
     return round(a * 1000), round(b * 1000)
 
 
-def set_priority(level: str) -> int:
-    """本プロセスの CPU 優先度を下げ、エンジンの起動時に渡す Windows の優先度フラグを返す。
-
-    Windows では親が BELOW_NORMAL / IDLE なら子もそれを引き継ぐが、念のため起動時にも明示する。
-    Linux などでは nice 値を上げる (子プロセスに引き継がれる)。
-    """
-    if level == "normal":
-        return 0
-    if sys.platform == "win32":
-        flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS if level == "below-normal" else subprocess.IDLE_PRIORITY_CLASS
-        try:
-            import ctypes
-            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-            if not k32.SetPriorityClass(k32.GetCurrentProcess(), flags):
-                log.warning("本プロセスの優先度を変えられませんでした (エンジンの優先度だけ変えます)")
-        except (OSError, AttributeError) as e:
-            log.warning("本プロセスの優先度を変えられませんでした: %s", e)
-        return flags
-    try:
-        os.nice(10 if level == "below-normal" else 19)
-    except OSError as e:
-        log.warning("優先度 (nice) を変えられませんでした: %s", e)
-    return 0
-
-
 def fmt_sec(ms: int) -> str:
     return f"{ms / 1000:g}秒"
-
-
-def go_args(nodes: int | None, movetime: int | None, depth: int | None) -> str:
-    if nodes is not None:
-        return f"nodes {nodes}"
-    if movetime is not None:
-        return f"movetime {movetime}"
-    if depth is not None:
-        return f"depth {depth}"
-    raise ValueError("思考量が指定されていません")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3756,7 +2558,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="PSV に書く評価値の選び方。maxabs=対局時と全解析時のうち絶対値最大, "
                         "mean=対局時と全解析時の勝率平均 (確定した詰みがあれば詰みを優先), "
                         "mean-analysis=mean と同じだが対局時の評価値は使わず解析の評価値だけで平均, "
-                        "last=最後の解析の評価値。score_select_compare.py で棋譜から比べられる")
+                        "last=最後の解析の評価値。どれがよいかは、作った棋譜 (--kifu-out) を OrderTools の score_select_compare.py に渡すと比べられる")
     p.add_argument("--score-rescale", type=parse_rescale, default=None, metavar="S:S2",
                    help="エンジンの評価値を、勝率の係数 S の尺度から S2 の尺度に換算して書き出す "
                         "(評価値 × S2 / S。詰みと優等局面 / 劣等局面の ±31753 はそのまま)。S は psv_fit_scale.py で測った値で、"
@@ -3771,10 +2573,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prefer-exact", action=argparse.BooleanOptionalAction, default=True,
                    help="bestmove 直前の評価値が lowerbound/upperbound のとき、それより前の bound なしの評価値を使う。"
                         "bound 付きの値は「これ以上/以下」としか言っていないので、教師には確定した値を優先する (既定で有効)。"
-                        "--no-prefer-exact で以前の動作 (bestmove 直前の最終評価値をそのまま使う。やねうら王の gensfen と同じ)")
+                        "--no-prefer-exact なら bestmove 直前の最終評価値をそのまま使う (やねうら王の gensfen と同じ)")
     p.add_argument("--keep-unconfirmed-mates", action="store_true",
-                   help="確定しない詰み (詰ます向きの upperbound / 詰まされる向きの lowerbound) も評価値の候補に残す "
-                        "(以前の動作)。既定では候補から外し、候補が残らない局面は書き出さない")
+                   help="確定しない詰み (詰ます向きの upperbound / 詰まされる向きの lowerbound) も評価値の候補に残す。"
+                        "既定では候補から外し、候補が残らない局面は書き出さない")
     p.add_argument("--analysis-use-book", action="store_true",
                    help="逆順解析でもエンジン定跡を使う (既定は解析中だけ USI_OwnBook=false)")
     p.add_argument("--min-ply", type=int, default=1, help="gamePly がこれ未満の局面は書き出さない")
@@ -3828,50 +2630,8 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None) -> int:
-    cfg = build_parser().parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if cfg.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        datefmt="%H:%M:%S",
-    )
-    if cfg.board == "cshogi" and cshogi is None:
-        raise SystemExit("cshogi が見つかりません (pip install cshogi)。--board python なら cshogi なしで動きます")
-    cfg.board_impl = "cshogi" if cfg.board in ("auto", "cshogi") and cshogi is not None else "python"
-    cfg.priority_flags = set_priority(cfg.priority)
-    start_lines = load_start_lines(cfg.startpos_file)
-    cfg.input_psv = expand_input_paths(cfg.input_psv)
-    if cfg.input_psv:
-        check_input_mode(cfg, start_lines)
-        cfg.random_opening_ply = (0, 0)  # 序盤のランダム手は指さない (表示と確認のため)
-        cfg.random_opening_pieces = "any"
-        if cfg.games is None:
-            cfg.games = 1 << 62  # 入力のすべて
-    else:
-        if all(x is None for x in (cfg.play_nodes, cfg.play_time, cfg.play_depth, cfg.play_clock, cfg.play_fischer)):
-            raise SystemExit("対局時の思考量を --play-nodes / --play-time / --play-depth / --play-clock / --play-fischer の"
-                             "どれかで指定してください (棋譜 PSV を解析するなら --input-psv)")
-        if cfg.games is None:
-            cfg.games = 100
-
-    if cfg.threads < 1 or cfg.workers < 1:
-        raise SystemExit("--threads と --workers は 1 以上を指定してください")
-    if cfg.max_consecutive_timeouts < 1:
-        raise SystemExit("--max-consecutive-timeouts は 1 以上を指定してください")
-    if cfg.analysis_passes < 0:
-        raise SystemExit("--analysis-passes は 0 以上を指定してください")
-    cfg.engine_specs = resolve_engine_specs(cfg)
-    cfg.separate_engines = cfg.engine_specs[BLACK] != cfg.engine_specs[WHITE]
-    sample_bases = check_sampling(cfg)
-    if sample_bases:
-        # 例として、1 つ目のワーカーのエンジンが書くファイル名を表示する
-        sides = [(BLACK, "b"), (WHITE, "w")] if cfg.separate_engines else [(BLACK, "")]
-        ex = [per_process_sample_spec(cfg.engine_specs[side], 0, tag)[1] for side, tag in sides]
-        log.info("探索木の局面は、エンジンのプロセスごとのファイルに追記します: %s など",
-                 ", ".join(str(x) for x in ex if x is not None))
-
-    if cfg.swap_colors and not cfg.separate_engines:
-        log.warning("先手・後手が同じエンジンなので --swap-colors は意味がありません (無視します)")
+def resolve_scores(cfg: argparse.Namespace) -> None:
+    """評価値の換算 (--score-rescale) と、勝率平均の係数を決める。"""
     side_rescale = (cfg.score_rescale_black, cfg.score_rescale_white)
     if not cfg.separate_engines and any(r is not None for r in side_rescale):
         raise SystemExit("先手・後手が同じエンジンなので --score-rescale-black / --score-rescale-white は使えません。"
@@ -3892,10 +2652,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--score-mean-scale は正の値を指定してください")
     if cfg.score_select in ("last", "mean-analysis") and cfg.analysis_passes == 0:
         log.warning("--analysis-passes 0 で --score-select %s なので、対局時の評価値を使います", cfg.score_select)
-    seed_given = cfg.seed is not None
-    if cfg.seed is None:
-        cfg.seed = int.from_bytes(os.urandom(4), "little")
-    cfg.seed_salt = 0  # 同じ --seed で既存の出力に追記するとき、前回と同じ序盤を繰り返さないための値
+
+
+def resolve_thinking(cfg: argparse.Namespace) -> None:
+    """対局・解析・ランダム手の思考量 (go の引数) を決める。"""
     cfg.clock = None  # (mode, 持ち時間ms, 秒読み/加算ms)
     cfg.time_control_kif = None  # KIF の「持ち時間」に書く文字列
     if cfg.play_clock is not None or cfg.play_fischer is not None:
@@ -3948,6 +2708,9 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--play-clock / --play-fischer で --random-opening-pieces multipv を使うときは、"
                              "--random-multipv-depth か --random-multipv-nodes を指定してください")
 
+
+def resolve_extra_outputs(cfg: argparse.Namespace) -> None:
+    """--output-branch と --output-better の設定を決める。"""
     cfg.branch_go_args = None
     if cfg.output_branch:
         if cfg.output_branch.resolve() == cfg.output.resolve():
@@ -3987,7 +2750,10 @@ def main(argv: list[str] | None = None) -> int:
         if cfg.better_result_scale <= 0:
             raise SystemExit("--better-result-scale は正の値を指定してください")
 
-    if (not cfg.input_psv and cfg.games > 1 and not start_lines and cfg.random_opening_ply[1] == 0
+
+def log_settings(cfg: argparse.Namespace, sample_bases: list[Path]) -> None:
+    """始める前に、注意と設定を表示する。"""
+    if (not cfg.input_psv and cfg.games > 1 and not cfg.startpos_file and cfg.random_opening_ply[1] == 0
             and cfg.threads == 1):
         log.warning("開始局面ファイル・ランダム序盤なし、かつ 1 スレッドです。"
                     "探索が決定的だと毎局同じ棋譜になります")
@@ -4057,38 +2823,33 @@ def main(argv: list[str] | None = None) -> int:
             log.info("やねうら王は通信の遅れを見込んで NetworkDelay / NetworkDelay2 (既定 120 / 1120 ミリ秒) だけ"
                      "早めに指します。短い持ち時間では --option NetworkDelay=0 --option NetworkDelay2=0 などで調整できます")
 
-    shared = Shared(cfg)
-    if cfg.input_psv:
-        pass
-    elif shared.next_game > 0:
-        log.info("%s に前回までの棋譜があるので、局番号 %d から続けます", cfg.kifu_out, shared.next_game)
-    elif seed_given and shared.existing_records > 0:
-        # 局番号が 0 からになるので、そのままだと前回と同じ seed・局番号の組で同じ序盤 (1 スレッドの
-        # 深さ・ノード指定なら同じ棋譜) を繰り返してしまう。既存の局面数を seed に混ぜて変える
-        cfg.seed_salt = shared.existing_records
-        log.info("%s に既存の局面が %d あるので、前回と同じ序盤にならないよう seed を変えて続けます",
-                 cfg.output, shared.existing_records)
-    threads = [
-        threading.Thread(target=worker_main, args=(w, shared, start_lines), name=f"worker{w}",
-                         daemon=True)
-        for w in range(cfg.workers)
-    ]
-    for t in threads:
-        t.start()
+
+def run_workers(cfg: argparse.Namespace, shared: Shared, start_lines: list[str]) -> None:
+    """全部のワーカーが終わるまで待つ。Ctrl+C の 1 回目は進行中の対局を書き終えてから、2 回目はすぐに止まる。"""
+    threads = [threading.Thread(target=worker_main, args=(w, shared, start_lines), name=f"worker{w}", daemon=True)
+               for w in range(cfg.workers)]
     try:
-        while any(t.is_alive() for t in threads):
+        with common.CtrlC() as ctrl_c:
             for t in threads:
-                t.join(timeout=0.5)
-    except KeyboardInterrupt:
-        log.warning("中断要求を受けました。進行中の対局が終わり次第終了します (もう一度 Ctrl+C で即終了)")
-        shared.stop.set()
-        try:
-            for t in threads:
-                t.join()
-        except KeyboardInterrupt:
-            pass
+                t.start()
+            while ctrl_c.count < 2 and any(t.is_alive() for t in threads):
+                if ctrl_c.count and not shared.stop.is_set():
+                    log.warning("中断要求を受けました。進行中の対局が終わり次第終了します (もう一度 Ctrl+C で即終了)")
+                    shared.stop.set()
+                for t in threads:
+                    t.join(timeout=0.2)
+                    if ctrl_c.count:
+                        break
+            if ctrl_c.count >= 2:
+                log.warning("進行中の対局を捨てて終了します")
+                with shared.lock:  # 1 局を書いている途中なら、書き終わるのを待つ
+                    shared.closed = True
     finally:
         shared.close()
+
+
+def log_results(cfg: argparse.Namespace, shared: Shared, sample_bases: list[Path]) -> None:
+    """終わったときの集計を表示する。"""
     if cfg.input_psv:
         log.info("%s", shared.input_summary())
         with shared.lock:
@@ -4120,7 +2881,7 @@ def main(argv: list[str] | None = None) -> int:
                         "--random-multipv-diff を増やしてください", shared.opening_log10_mean(), cfg.games,
                         min(100.0, 100 * expected))
         if shared.opening_repeats / shared.opening_games > 0.01:
-            log.warning("同じ序盤から始まった対局が 1%% を超えています。--threads 1 では探索が決定的なので、"
+            log.warning("同じ序盤から始まった対局が 1% を超えています。--threads 1 では探索が決定的なので、"
                         "それらは最後まで同じ棋譜になります。--random-opening-ply を増やすか、--random-multipv を"
                         "増やすか、--random-multipv-diff を広げてください")
     if cfg.clock is not None and shared.games_done:
@@ -4132,12 +2893,82 @@ def main(argv: list[str] | None = None) -> int:
             log.info("時間切れ負け: %d局", shared.time_losses[0])
     if cfg.separate_engines and shared.games_done and not cfg.input_psv:  # --input-psv の勝敗は棋譜のもの
         a, b, d = shared.engine_score
-        names = [f"{cfg.engine_specs[s].path.stem} ({ja})" for s, ja in ((BLACK, "--engine-black 側"),
-                                                                       (WHITE, "--engine-white 側"))]
+        who = [f"{cfg.engine_specs[s].path.stem} ({ja})" for s, ja in ((BLACK, "--engine-black 側"),
+                                                                     (WHITE, "--engine-white 側"))]
         n = a + b + d
         log.info("エンジン別の勝敗: %s %d勝 / %s %d勝 / 引き分け %d (%s の勝率 %.1f%%%s)",
-                 names[0], a, names[1], b, d, names[0], 100.0 * (a + 0.5 * d) / n,
+                 who[0], a, who[1], b, d, who[0], 100.0 * (a + 0.5 * d) / n,
                  "、先後入替あり" if cfg.swap_colors else "、先後固定のため先手有利の分も含む")
+
+
+def main(argv: list[str] | None = None) -> int:
+    cfg = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if cfg.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    if cfg.board == "cshogi" and cshogi is None:
+        raise SystemExit("cshogi が見つかりません (pip install cshogi)。--board python なら cshogi なしで動きます")
+    cfg.board_impl = "cshogi" if cfg.board in ("auto", "cshogi") and cshogi is not None else "python"
+    cfg.priority_flags = set_priority(cfg.priority)
+    start_lines = load_start_lines(cfg.startpos_file)
+    cfg.input_psv = common.expand_inputs(cfg.input_psv)
+    if cfg.input_psv:
+        check_input_mode(cfg, start_lines)
+        cfg.random_opening_ply = (0, 0)  # 序盤のランダム手は指さない (表示と確認のため)
+        cfg.random_opening_pieces = "any"
+        if cfg.games is None:
+            cfg.games = 1 << 62  # 入力のすべて
+    else:
+        if all(x is None for x in (cfg.play_nodes, cfg.play_time, cfg.play_depth, cfg.play_clock, cfg.play_fischer)):
+            raise SystemExit("対局時の思考量を --play-nodes / --play-time / --play-depth / --play-clock / --play-fischer の"
+                             "どれかで指定してください (棋譜 PSV を解析するなら --input-psv)")
+        if cfg.games is None:
+            cfg.games = 100
+
+    if cfg.threads < 1 or cfg.workers < 1:
+        raise SystemExit("--threads と --workers は 1 以上を指定してください")
+    if cfg.max_consecutive_timeouts < 1:
+        raise SystemExit("--max-consecutive-timeouts は 1 以上を指定してください")
+    if cfg.analysis_passes < 0:
+        raise SystemExit("--analysis-passes は 0 以上を指定してください")
+    check_output_files(cfg)
+    cfg.engine_specs = resolve_engine_specs(cfg)
+    cfg.separate_engines = cfg.engine_specs[BLACK] != cfg.engine_specs[WHITE]
+    sample_bases = check_sampling(cfg)
+    if sample_bases:
+        # 例として、1 つ目のワーカーのエンジンが書くファイル名を表示する
+        sides = [(BLACK, "b"), (WHITE, "w")] if cfg.separate_engines else [(BLACK, "")]
+        ex = [per_process_sample_spec(cfg.engine_specs[side], 0, tag)[1] for side, tag in sides]
+        log.info("探索木の局面は、エンジンのプロセスごとのファイルに追記します: %s など",
+                 ", ".join(str(x) for x in ex if x is not None))
+
+    if cfg.swap_colors and not cfg.separate_engines:
+        log.warning("先手・後手が同じエンジンなので --swap-colors は意味がありません (無視します)")
+    resolve_scores(cfg)
+    seed_given = cfg.seed is not None
+    if cfg.seed is None:
+        cfg.seed = int.from_bytes(os.urandom(4), "little")
+    cfg.seed_salt = 0  # 同じ --seed で既存の出力に追記するとき、前回と同じ序盤を繰り返さないための値
+    resolve_thinking(cfg)
+    resolve_extra_outputs(cfg)
+    check_engines(cfg)
+    log_settings(cfg, sample_bases)
+
+    shared = Shared(cfg)
+    if cfg.input_psv:
+        pass
+    elif shared.next_game > 0:
+        log.info("%s に前回までの棋譜があるので、局番号 %d から続けます", cfg.kifu_out, shared.next_game)
+    elif seed_given and shared.existing_records > 0:
+        # 局番号が 0 からになるので、そのままだと前回と同じ seed・局番号の組で同じ序盤 (1 スレッドの
+        # 深さ・ノード指定なら同じ棋譜) を繰り返してしまう。既存の局面数を seed に混ぜて変える
+        cfg.seed_salt = shared.existing_records
+        log.info("%s に既存の局面が %d あるので、前回と同じ序盤にならないよう seed を変えて続けます",
+                 cfg.output, shared.existing_records)
+    run_workers(cfg, shared, start_lines)
+    log_results(cfg, shared, sample_bases)
     if shared.failed:
         log.error("エラーのため途中で停止しました (上のエラーを確認してください)")
         return 1

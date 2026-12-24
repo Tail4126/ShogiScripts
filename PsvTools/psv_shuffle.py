@@ -16,7 +16,7 @@ tatara の nnue-train は ``--data`` にファイル 1 本を取り、ディス�
 バケット内の重複除去だけで全体の重複が取り除ける。
 
 まとめ方 (``--dedup-mode``):
-  first    入力順で最初の 1 件をそのまま残す (従来の動作)
+  first    入力順で最初の 1 件をそのまま残す
   maxabs   score の絶対値が最大のレコードをそのまま残す
   mean     score の平均
   trimmed  score の上位・下位 ``--dedup-trim`` % ずつを除いた平均
@@ -38,7 +38,7 @@ mean / trimmed / median は ``--dedup-space winrate`` で勝率 (シグモイド
 game_result の決め方 (``--dedup-result``):
   sample    重複したレコードから 1 件を無作為に選び、その勝敗を使う (既定)。
             多くの局面を平均すると、勝敗の期待値が重複全体の実際の勝率と一致する
-  majority  重複全体の多数決 (勝ち・負けの合計の符号、同数なら引き分け 0。以前の動作)。
+  majority  重複全体の多数決 (勝ち・負けの合計の符号、同数なら引き分け 0)。
             52% 勝ち・48% 負けの局面でも「勝ち」になるので、序盤のように何度も現れる局面ほど
             学習の勝敗項 ((1 - λ) × 勝敗) が実際より極端になる
 ``--dedup-result-prior`` を使うと、重複した局面の score に試合の勝率がすでに入っているので、
@@ -72,315 +72,54 @@ game_result の決め方 (``--dedup-result``):
   --eval-only の入力は、ほかの入力と同じく出力に含まれる (重複がなければそのまま出る)。
   見分けるために一時的に PSV の 40 バイト目 (padding) を使い、出力では 0 に戻す。
 
-速さとメモリ (同じ入力・同じ seed・同じ --memory-mib なら、出力は以前の版とバイト単位で同じ):
-  - 並べ替えた配列を丸ごと作らず、少しずつ取り出しながら書き出す
-  - 重複除去は、使い終わった配列をすぐに消し、勝敗と詰みは該当するレコードだけで数える
-  - メモリのピーク (1,500 万局面での実測): 並べ替えだけなら入力の約 1.3 倍 (以前は約 2.3 倍)、
-    重複除去ありでも約 2.9 倍まで (以前は約 4 倍)。外部シャッフルでも --memory-mib の約 2/3 まで (以前はほぼ全部)
-  - バケットの振り分けは 16 bit の基数ソート、同一局面のまとめは 1 回のハッシュのソート
-    (以前は 32 バイトのキーで 4 回の並べ替え) にした。ハッシュが衝突したら以前の方法でやり直すので結果は同じ
-  - 入力は確保済みのバッファへ直接読む (毎回大きな配列を確保し直さない)
+出力の再現性: 同じ入力・同じ seed・同じ --memory-mib なら、出力はバイト単位で同じになる (版が変わっても同じにしている)。
+
+メモリ (1,500 万局面での実測のピーク):
+  並べ替えだけなら入力の約 1.3 倍、重複除去ありで約 2.9 倍。外部シャッフルでは --memory-mib の約 2/3 まで。
 
 大きな入力 (数十億局面):
-  - 一時ファイルは同時に 900 個までにする。それより多くのバケットが要るとき (入力がとても大きいか --memory-mib が
-    小さいとき) は、900 個に分けてから、それぞれをさらに小分けにして処理する (以前はエラーで止まっていた)
+  - 一時ファイルは同時に 900 個まで。それより多くのバケットが要るとき (入力がとても大きいか --memory-mib が小さいとき)
+    は、900 個に分けてから、それぞれをさらに小分けにして処理する
   - --dedup で同じ局面がとても多い (序盤の局面が対局の数だけ出るなど) と、そのバケットだけが大きくなる。
     予定の 1.5 倍を超えたバケットは、別のハッシュでさらに小分けにしてから処理する。それでも小さくならない
     (1 つの局面ばかりの) ときは、そのまま 1 度に処理する (1 局面あたり約 80 バイト。6,500 万回出る局面で約 5 GB)
-  - 偏りのない普通の入力では、同じ seed なら以前の版と同じ出力になる
-必要なディスク容量: 一時ファイル + 出力で入力合計のおよそ 2 倍。
+必要なディスク容量: 一時ファイルに入力合計と同じだけ。一時ファイルは使い終わったものから消すので、出力を同じ
+ドライブに置くなら、合わせて入力合計より少し多いくらいで足りる。足りないときは、始める前に止まる。
 入力は *.psv のようなワイルドカードでも指定できる (Windows のコマンドプロンプト向け)。
 生成中のファイルで末尾のレコードが書きかけ (サイズが 40 の倍数でない) のときは、その書きかけ分を無視する。
-必要なもの: Python 3.15 (3.10 以降なら動く), ``pip install numpy``
+必要なもの: Python 3.15 (3.10 以降なら動く), ``pip install numpy``、同じフォルダの psvlib
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
-import glob
 import logging
-import math
 import os
+import shutil
 import sys
-import tempfile
 import time
 from pathlib import Path
-from typing import Callable
+from typing import IO, Callable
 
 import numpy as np
 
+from psvlib.psv_common import (MASK64, PADDING_OFS, RECORD, RESPLIT_SLACK, RESULT_OFS, SCORE_LIMIT, SCORE_OFS,
+                               VALUE_MATE_IN_MAX_PLY, AssignFn, BucketPlan, check_disk_space, check_memory_mib,
+                               check_outputs, collect_inputs, group_records, hash_assign, iter_buckets,
+                               new_write_buffer, plan_buckets, read_into, record_count, replacing, scores_of,
+                               volume_of, write_rows)
+
 log = logging.getLogger("psv_shuffle")
 
-RECORD = 40
-SFEN_BYTES = 32
-SCORE_OFS = 32  # i16 LE
-RESULT_OFS = 38  # i8
-VALUE_MATE_IN_MAX_PLY = 32000 - 246  # やねうら王: |score| がこれ以上なら詰みスコア
-MASK64 = 0xFFFFFFFFFFFFFFFF
-WRITE_CHUNK = 1 << 16  # 並べ替えながら書き出すときに 1 回に取り出す局面数 (2.5 MiB。CPU のキャッシュに収まる)
-
 DEDUP_MODES = ("first", "maxabs", "mean", "trimmed", "median")
+AGG_MODES = ("mean", "trimmed", "median")  # score を集計するまとめ方 (ほかは 1 件をそのまま残す)
 
-
-def record_count(path: Path) -> int:
-    """レコード数。末尾が書きかけ (生成中のファイルなど) なら、その分は数えない (読むときも読まない)。"""
-    size = path.stat().st_size
-    if size % RECORD:
-        log.warning("%s: 末尾の %d バイトは書きかけのレコードなので無視します (生成中のファイルなら正常です。"
-                    "生成中でなければ PSV ではないか壊れている可能性があります)", path, size % RECORD)
-    return size // RECORD
-
-
-def read_exact(f, out: np.ndarray) -> None:
-    """f (バッファなしの FileIO) から out の大きさ分をそのまま out に読み込む (余分なコピーなし)。"""
-    mv = memoryview(out).cast("B")
-    got = 0
-    while got < len(mv):
-        k = f.readinto(mv[got:])
-        if not k:
-            raise SystemExit(f"{f.name}: 読み込みの途中でファイルが終わりました (実行中に短くなった可能性があります)")
-        got += k
-
-
-def read_records_into(path: Path, out: np.ndarray) -> None:
-    """先頭から len(out) レコードを out に読む (書きかけの末尾は読まない)。"""
-    with open(path, "rb", buffering=0) as f:
-        read_exact(f, out)
-
-
-def write_rows(f, arr: np.ndarray, idx: np.ndarray, buf: np.ndarray) -> None:
-    """arr[idx] (行の並べ替え) を書き出す。並べ替えた配列を丸ごと作らず、len(buf) 行ずつ buf に取り出して書く。
-
-    書き出すバイト列は arr[idx].tofile() と同じ。np.take(..., out=) で使い回すバッファに取り出すほうが、
-    arr[idx] (fancy index) で新しい配列を作るより 2〜3 倍速い (余分なメモリも buf の分だけ)。
-    """
-    step = len(buf)
-    for a in range(0, len(idx), step):
-        part = idx[a:a + step]
-        out = buf[:len(part)]
-        np.take(arr, part, axis=0, out=out)
-        f.write(out)
-
-
-def write_permuted(f, arr: np.ndarray, perm: np.ndarray) -> None:
-    """arr[perm] を書き出す (書き出すバイト列は arr[perm].tofile() と同じ)。"""
-    if len(perm):
-        write_rows(f, arr, perm, np.empty((min(WRITE_CHUNK, len(perm)), RECORD), dtype=np.uint8))
-
-
-def expand_inputs(paths: list[Path]) -> list[Path]:
-    """Windows のコマンドプロンプトは *.psv を展開しないので、ワイルドカードはここで展開する。"""
-    out: list[Path] = []
-    for p in paths:
-        if not p.exists() and any(ch in str(p) for ch in "*?["):
-            matched = sorted(glob.glob(str(p)))
-            if not matched:
-                raise SystemExit(f"一致するファイルがありません: {p}")
-            out += [Path(m) for m in matched]
-        else:
-            out.append(p)
-    return out
-
-
-def read_input_list(path: Path) -> list[Path]:
-    """--input-list のテキストファイルから PSV のパスを読む。
-
-    1 行に 1 つ。空行と # で始まる行は飛ばし、前後の空白と "…" の引用符は取る。ワイルドカードも書ける。
-    相対パスはリストファイルのあるフォルダから見た位置。文字コードは UTF-8 (BOM 付きも可) で読み、
-    読めなければ cp932 (Windows のコマンドプロンプトで dir /b /s *.psv > list.txt としたときの文字コード)。
-    """
-    if not path.is_file():
-        raise SystemExit(f"--input-list のファイルが見つかりません: {path}")
-    data = path.read_bytes()
-    try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        try:
-            text = data.decode("cp932")
-        except UnicodeDecodeError:
-            raise SystemExit(f"{path}: UTF-8 でも cp932 でも読めません") from None
-    out: list[Path] = []
-    for line in text.splitlines():
-        s = line.strip().strip('"').strip()
-        if not s or s.startswith("#"):
-            continue
-        p = Path(s)
-        out.append(p if p.is_absolute() else path.parent / p)
-    if not out:
-        raise SystemExit(f"{path} にパスが 1 つも書かれていません")
-    return out
-
-
-def collect_inputs(paths: list[Path], lists: list[Path] | None, warn: Callable[[str], None]) -> list[Path]:
-    """コマンドラインのパスと --input-list のパスをまとめる。
-
-    ワイルドカードを展開し、同じファイルが 2 回以上あれば 1 回にし (2 回読むと同じ局面が重複するため)、
-    見つからないファイルはまとめて報告する。
-    """
-    raw = list(paths)
-    for lst in lists or []:
-        raw += read_input_list(lst)
-    if not raw:
-        raise SystemExit("入力の PSV ファイルを指定してください (ファイル名を並べるか --input-list でリストを渡す)")
-    out: list[Path] = []
-    seen: set[Path] = set()
-    n_dup = 0
-    for p in expand_inputs(raw):
-        r = p.resolve()
-        if r in seen:
-            n_dup += 1
-            continue
-        seen.add(r)
-        out.append(r)
-    if n_dup:
-        warn(f"同じファイルが {n_dup} 回重ねて指定されていたので、1 回だけ読みます")
-    missing = [p for p in out if not p.is_file()]
-    if missing:
-        shown = "\n  ".join(str(p) for p in missing[:10])
-        more = f"\n  ほか {len(missing) - 10} 個" if len(missing) > 10 else ""
-        raise SystemExit(f"入力が見つかりません ({len(missing)} 個):\n  {shown}{more}")
-    return out
-
-
-def record_words(arr: np.ndarray) -> np.ndarray:
-    """(n, 40) uint8 のレコードを (n, 5) の uint64 として見る (連続ならコピーなし)。先頭 4 列が PackedSfen。"""
-    return np.ascontiguousarray(arr).view("<u8")
-
-
-def sfen_hash(chunk: np.ndarray, seed: int) -> np.ndarray:
-    """PackedSfen 32 bytes から 64bit ハッシュ (splitmix64 系の混合) を作る (バケットの振り分け用)。
-
-    値は以前の版と同じ (同じ seed なら同じバケットに入る)。一時配列を作らないよう、その場で計算する。
-    """
-    words = record_words(chunk)
-    with np.errstate(over="ignore"):
-        h = np.full(len(chunk), np.uint64(0x9E3779B97F4A7C15) ^ np.uint64(seed & MASK64))
-        t = np.empty_like(h)
-        for i in range(4):
-            h ^= words[:, i]
-            h *= np.uint64(0xBF58476D1CE4E5B9)
-            np.right_shift(h, np.uint64(31), out=t)
-            h ^= t
-            h *= np.uint64(0x94D049BB133111EB)
-            np.right_shift(h, np.uint64(29), out=t)
-            h ^= t
-    return h
-
-
-_GROUP_K = (np.uint64(0x9E3779B97F4A7C15), np.uint64(0xC2B2AE3D27D4EB4F),
-            np.uint64(0x165667B19E3779F9), np.uint64(0xD6E8FEB86659FD93))
-
-
-def group_hash(words: np.ndarray) -> np.ndarray:
-    """同一局面をまとめるときに並べ替えに使うハッシュ (PackedSfen の 4 語の積和)。
-
-    並べ替えにしか使わず、同じハッシュのレコードが本当に同じ局面かは後で確かめるので、混ぜ方は簡単でよい。
-    """
-    with np.errstate(over="ignore"):
-        h = words[:, 0] * _GROUP_K[0]
-        t = np.empty_like(h)
-        for j in range(1, 4):
-            np.multiply(words[:, j], _GROUP_K[j], out=t)
-            h += t
-    return h
-
-
-VERIFY_CHUNK = 1 << 18  # ハッシュの衝突を確かめるときに 1 回に比べる局面数 (一時配列は 2 × 10 MiB)
-
-
-def group_records_lexsort(arr: np.ndarray, want_order: bool = False):
-    """以前の版のまとめ方 (32 バイトのキーで安定ソート)。ハッシュが衝突したときだけ使う。"""
-    n = len(arr)
-    words = record_words(arr)
-    order = np.lexsort((words[:, 3], words[:, 2], words[:, 1], words[:, 0]))  # 安定: 同じ局面は入力順
-    new = np.zeros(n, dtype=bool)
-    new[0] = True
-    for j in range(4):
-        col = words[order, j]
-        new[1:] |= col[1:] != col[:-1]
-        del col
-    first_sorted = order[new]
-    gid = np.cumsum(new, dtype=np.int32)
-    gid -= 1
-    del new
-    by_first = np.argsort(first_sorted, kind="stable")
-    renum = np.empty(len(first_sorted), dtype=np.int32)
-    renum[by_first] = np.arange(len(first_sorted), dtype=np.int32)
-    first = first_sorted[by_first]
-    del by_first, first_sorted
-    inv = np.empty(n, dtype=np.int32)
-    inv[order] = renum[gid]
-    return first, inv, (np.argsort(inv, kind="stable") if want_order else None)
-
-
-def group_records(arr: np.ndarray, want_order: bool = False):
-    """PackedSfen が同じレコードをまとめる (結果は以前の版の lexsort による方法と同じ)。
-
-    戻り値 (first, inv, grouped):
-      first    局面ごとの最初のレコードの番号 (昇順 = 入力で最初に現れた順)
-      inv      レコードごとの局面の番号 (int32、first の添字。最初に現れた順に 0, 1, 2, ...)
-      grouped  want_order のとき np.argsort(inv, kind="stable") と同じ配列 (局面の番号の順、同じ局面の中は
-               入力順)。並べ替えをし直さずに作る。want_order でなければ None
-    32 バイトのキーで 4 回安定ソートする代わりに、64 bit のハッシュで 1 回だけ安定ソートする。
-    同じハッシュのまとまりの中で 32 バイトがすべて一致するかを確かめ、1 つでも違えば (ハッシュの衝突。
-    数億局面に 1 回あるかないか) 以前の方法でやり直す。
-    """
-    n = len(arr)
-    words = record_words(arr)
-    h = group_hash(words)
-    order = np.argsort(h, kind="stable")
-    hs = h[order]
-    del h
-    new = np.empty(n, dtype=bool)
-    new[0] = True
-    np.not_equal(hs[1:], hs[:-1], out=new[1:])
-    del hs
-    starts = np.flatnonzero(new)
-    gid = np.cumsum(new, dtype=np.int32)
-    gid -= 1
-    del new
-    first_sorted = order[starts]  # 安定なので各まとまりの先頭が最初に現れたレコード
-    if not want_order:
-        starts = None  # 以降は grouped を作るときにしか使わない (メモリを空ける)
-    # 同じハッシュのレコードが、そのまとまりの最初のレコードと 32 バイトとも一致するか (少しずつ比べる)
-    for a in range(0, n, VERIFY_CHUNK):
-        b = min(n, a + VERIFY_CHUNK)
-        if not np.array_equal(np.take(words, order[a:b], axis=0)[:, :4],
-                              np.take(words, first_sorted[gid[a:b]], axis=0)[:, :4]):
-            log.info("ハッシュの衝突があったので、この %d 局面は以前の方法でまとめます", n)
-            del order, gid, starts, first_sorted
-            return group_records_lexsort(arr, want_order)
-    by_first = np.argsort(first_sorted)  # 値はすべて異なるので、安定でなくても同じ結果
-    renum = np.empty(len(first_sorted), dtype=np.int32)
-    renum[by_first] = np.arange(len(first_sorted), dtype=np.int32)
-    first = first_sorted[by_first]
-    del by_first, first_sorted
-    inv = np.empty(n, dtype=np.int32)
-    inv[order] = renum[gid]
-    if not want_order:
-        return first, inv, None
-    # ハッシュ順のまとまり k (並べ替えた順で starts[k] から) を、局面の番号 renum[k] の位置へ移す。
-    # 安定な並べ替えなので、まとまりの中はすでに入力順に並んでいる
-    counts = np.bincount(inv, minlength=len(first))
-    base = np.cumsum(counts, dtype=np.int64)
-    base -= counts
-    del counts
-    base = base[renum]
-    base -= starts
-    del renum, starts
-    dest = base[gid]
-    del base, gid
-    dest += np.arange(n, dtype=np.int64)
-    grouped = np.empty(n, dtype=np.int64)
-    grouped[dest] = order
-    return first, inv, grouped
-
-
-EVAL_ONLY_OFS = 39  # --eval-only の入力の印を一時的に置く場所 (padding)。出力では 0 に戻す
+EVAL_ONLY_OFS = PADDING_OFS  # --eval-only の入力の印を一時的に置く場所 (padding)。出力では 0 に戻す
 # --lambda で変えない |score| の下限 (詰みスコアと「確定しない詰みなどの上限値」31753)。BulletOu の
 # score_drop_abs 31753 で学習から除かれる値なので、そのままにしておく。変えた score もこれ未満に収める
-LAMBDA_SCORE_LIMIT = VALUE_MATE_IN_MAX_PLY - 1
+LAMBDA_SCORE_LIMIT = SCORE_LIMIT
 
 
 def lambda_target(p: np.ndarray, pc: np.ndarray, lam: float, scale: float) -> tuple[np.ndarray, np.ndarray]:
@@ -409,7 +148,7 @@ def apply_lambda_eval_only(arr: np.ndarray, lam: float, scale: float, stats: dic
     step = 1 << 20  # 一時配列 (1 レコードあたり数十バイト) が大きくならないよう、100 万件ずつ処理する
     for a in range(0, len(arr), step):
         part = arr[a:a + step]
-        s = np.ascontiguousarray(part[:, SCORE_OFS:SCORE_OFS + 2]).view("<i2").ravel()
+        s = scores_of(part)
         idx = np.flatnonzero((part[:, EVAL_ONLY_OFS] == 1) & (np.abs(s.astype(np.int32)) < LAMBDA_SCORE_LIMIT))
         if not len(idx):
             continue
@@ -451,15 +190,13 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
 
     # メモリのピークを抑えるため、使い終わった配列はすぐに消す (del)
     n = len(arr)
-    scores = np.ascontiguousarray(arr[:, SCORE_OFS:SCORE_OFS + 2]).view("<i2").ravel().astype(np.int32)
+    scores = scores_of(arr).astype(np.int32)
     counts = np.bincount(inv, minlength=n_groups).astype(np.int32)
     ends = np.cumsum(counts, dtype=np.int64)
     starts = (ends - counts).astype(np.int32)
 
     if mode == "maxabs":
-        # 局面ごとに |score| が最大のレコード (同値なら入力順で後のもの) を残す。
-        # 以前は np.lexsort((|score|, inv)) の各局面の末尾を取っていた。局面の番号順・入力順に並べた順序の上で
-        # 「最大値と等しい最後のレコード」を取れば同じものになる
+        # 局面ごとに |score| が最大のレコード (同値なら入力順で後のもの) を残す
         del first, inv, ends
         a = np.abs(scores)
         del scores
@@ -477,8 +214,7 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
         return np.take(arr, keep, axis=0)
 
     # 集計系: 局面ごとに score の昇順に並べ、順位で除外範囲を決める。
-    # (局面の番号, score) を 1 つの整数にして直接ソートする (以前の np.lexsort((scores, inv)) と同じ並びになり、
-    #  並べ替えの添字の配列を作らないので速い)
+    # (局面の番号, score) を 1 つの整数にして直接ソートする (並べ替えの添字の配列を作らないので速い)
     key = inv.astype(np.int64)
     key <<= 16
     key |= scores + 32768
@@ -524,9 +260,8 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
     agg = np.where(lo == hi, lo, agg)
     del lo, hi
 
-    # 局面ごとの勝ち・負けの数と、勝敗の和 (以前は勝敗を重みにして np.bincount で足していた。重みは 8 バイトの
-    # 浮動小数に直されて 1 レコードあたり 8 バイトの一時配列ができるので、勝ち・負けのレコードだけを数える。
-    # 値は整数なので以前と同じ)
+    # 局面ごとの勝ち・負けの数と、勝敗の和 (np.bincount の重みにすると 1 レコードあたり 8 バイトの一時配列が
+    # できるので、勝ち・負けのレコードだけを数える)
     results = arr[:, RESULT_OFS].view(np.int8)
     rw = results == 1
     rl = results == -1
@@ -554,7 +289,7 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
     n_res_loss = np.bincount(inv[rl], minlength=n_groups)
     other = ~(rw | rl)
     del rw, rl
-    other &= results != 0  # -1・0・1 以外の値 (壊れたレコード) も以前と同じく和に入れる
+    other &= results != 0  # -1・0・1 以外の値 (壊れたレコード) も和に入れる
     if countable is not None:
         other &= countable
     result_sum = n_res_win - n_res_loss
@@ -582,8 +317,7 @@ def dedup_records(arr: np.ndarray, mode: str = "first", trim_pct: float = 10.0,
         del eval_wr, wins, p, mixed
 
     # 詰みの優先 (trimmed / median で除外された分も含め、重複全体の詰みを見る)。
-    # 詰みのレコードは少ないので、詰みのレコードだけで数と和を求める (全レコードを重みにするより速く、
-    # 一時配列も小さい。値は整数の和なので以前と同じ)
+    # 詰みのレコードは少ないので、詰みのレコードだけで数と和を求める (全レコードを重みにするより速く、一時配列も小さい)
     win = scores >= VALUE_MATE_IN_MAX_PLY
     loss = scores <= -VALUE_MATE_IN_MAX_PLY
     iw = inv[win]
@@ -675,169 +409,80 @@ DedupFn = Callable[[np.ndarray], np.ndarray]
 LambdaFn = Callable[[np.ndarray], None]
 
 
-def finish_eval_only(arr: np.ndarray, lam_eval: LambdaFn | None) -> None:
-    """--eval-only の印 (padding) を書き出す前に 0 に戻す。--lambda の eval-only の処理があれば先に行う。"""
-    if lam_eval is not None:
-        lam_eval(arr)
-    arr[:, EVAL_ONLY_OFS] = 0
+class Shuffler:
+    """メモリに読んだレコードの 1 まとまり (全部か、バケット 1 つ) を、重複をまとめてから並べ替えて書く。"""
+
+    def __init__(self, rng: np.random.Generator, dedup: DedupFn | None, eval_only: set[Path],
+                 lam_eval: LambdaFn | None) -> None:
+        self.rng = rng
+        self.dedup = dedup
+        self.eval_only = eval_only
+        self.lam_eval = lam_eval
+        self.n_out = 0
+
+    def mark(self, path: Path, arr: np.ndarray) -> None:
+        """--eval-only の入力のレコードに印を付ける (--eval-only を使わないときは padding に触らない)。"""
+        if self.eval_only:
+            arr[:, EVAL_ONLY_OFS] = 1 if path in self.eval_only else 0
+
+    def reduce(self, arr: np.ndarray) -> np.ndarray:
+        """重複をまとめ、--eval-only の印を消す。元の配列が要らなくなるので、呼ぶ側は戻り値で置き換えること。"""
+        if self.dedup is not None:
+            arr = self.dedup(arr)
+        if self.eval_only:
+            if self.lam_eval is not None:
+                self.lam_eval(arr)
+            arr[:, EVAL_ONLY_OFS] = 0
+        return arr
+
+    def write(self, out: IO[bytes], arr: np.ndarray) -> None:
+        perm = self.rng.permutation(len(arr))
+        if len(perm):
+            write_rows(out, arr, perm, new_write_buffer(len(perm)))
+        self.n_out += len(arr)
 
 
-def shuffle_in_memory(inputs: list[Path], counts: list[int], output: Path, rng: np.random.Generator,
-                      dedup: DedupFn | None, eval_only: set[Path] | None = None,
-                      lam_eval: LambdaFn | None = None) -> tuple[int, int]:
+def shuffle_in_memory(inputs: list[Path], counts: list[int], out: IO[bytes], sh: Shuffler) -> None:
     arr = np.empty((sum(counts), RECORD), dtype=np.uint8)
-    pos = 0
-    for p, n in zip(inputs, counts):
-        read_records_into(p, arr[pos:pos + n])
-        if eval_only:
-            arr[pos:pos + n, EVAL_ONLY_OFS] = 1 if p in eval_only else 0
-        pos += n
-    n_in = len(arr)
-    if dedup is not None:
-        arr = dedup(arr)
-    if eval_only:
-        finish_eval_only(arr, lam_eval)
-    perm = rng.permutation(len(arr))
-    with open(output, "wb") as f:
-        write_permuted(f, arr, perm)
-    return n_in, len(arr)
+    for path, part in read_into(inputs, counts, arr):
+        sh.mark(path, part)
+    del part
+    arr = sh.reduce(arr)
+    sh.write(out, arr)
 
 
-RESPLIT_SLACK = 1.5  # バケットが予定の大きさのこの倍を超えたら、さらに分けてから処理する
-MAX_OPEN_BUCKETS = 900  # 同時に開く一時ファイルの数の上限 (OS のファイル数の上限に収める)
+def shuffle_external(inputs: list[Path], counts: list[int], out: IO[bytes], sh: Shuffler, seed: int,
+                     plan: BucketPlan) -> None:
+    """--dedup なら同じ局面が同じバケットに入るようにハッシュで、そうでなければ乱数で振り分ける。
+    バケットを処理する順番もランダムにする。"""
+    rng = sh.rng
+    assign: AssignFn = hash_assign(seed) if sh.dedup is not None else (
+        lambda chunk, k, level: rng.integers(0, k, size=len(chunk)))
+    buckets = iter_buckets(inputs, counts, plan, "psv_shuffle_", assign, sh.mark, lambda k: rng.permutation(k).tolist(),
+                           "シャッフル出力", 20)
+    with contextlib.closing(buckets):
+        for arr in buckets:
+            arr = sh.reduce(arr)
+            sh.write(out, arr)
+            del arr  # 次のバケットを読む前に手放す
 
 
-def split_bucket(path: Path, size: int, k: int, dedup: bool, seed: int, level: int,
-                 rng: np.random.Generator, buf_records: int) -> tuple[list[Path], np.ndarray]:
-    """バケットの一時ファイルを k 個にさらに分ける (同じ局面は同じ小分けに入る。--dedup でないときは乱数で分ける)。
-
-    小分けの中の順番は元のバケットの中の順番 (入力の順) のまま。元のファイルは消す。"""
-    sub_paths = [path.with_name(f"{path.stem}_{j:03d}.bin") for j in range(k)]
-    sizes = np.zeros(k, dtype=np.int64)
-    files = [open(q, "wb") for q in sub_paths]
-    try:
-        buf = np.empty((max(1, min(buf_records, size)), RECORD), dtype=np.uint8)
-        wbuf = np.empty((WRITE_CHUNK, RECORD), dtype=np.uint8)
-        with open(path, "rb", buffering=0) as f:
-            done = 0
-            while done < size:
-                n = min(len(buf), size - done)
-                chunk = buf[:n]
-                read_exact(f, chunk)
-                if dedup:
-                    # 1 段目と違う seed のハッシュで分ける (1 段目のバケットの中ではハッシュの剰余がそろっているため)
-                    ids = (sfen_hash(chunk, (seed + 0x9E3779B97F4A7C15 * level) & MASK64) % np.uint64(k)).astype(np.uint16)
-                else:
-                    ids = rng.integers(0, k, size=n).astype(np.uint16)
-                order = np.argsort(ids, kind="stable")
-                cnt = np.bincount(ids, minlength=k)
-                bounds = np.zeros(k + 1, dtype=np.int64)
-                np.cumsum(cnt, out=bounds[1:])
-                sizes += cnt
-                for j in np.flatnonzero(cnt).tolist():
-                    write_rows(files[j], chunk, order[bounds[j]:bounds[j + 1]], wbuf)
-                done += n
-    finally:
-        for fp in files:
-            fp.close()
-    path.unlink()
-    return sub_paths, sizes
-
-
-def shuffle_external(inputs: list[Path], counts: list[int], output: Path, rng: np.random.Generator,
-                     dedup: DedupFn | None, seed: int, n_buckets: int, chunk_records: int,
-                     tmpdir: Path, eval_only: set[Path] | None = None, budget_records: int | None = None,
-                     lam_eval: LambdaFn | None = None) -> tuple[int, int]:
-    """budget_records: 1 回にメモリで処理してよいレコード数の目安。バケットがこの RESPLIT_SLACK 倍を超えたら
-    (同じ局面がとても多い --dedup や、バケットの数を上限で抑えたとき)、さらに小分けにしてから処理する。"""
-    n_in = n_out = 0
-    bucket_sizes = np.zeros(n_buckets, dtype=np.int64)
-    with tempfile.TemporaryDirectory(prefix="psv_shuffle_", dir=tmpdir) as td:
-        bucket_paths = [Path(td) / f"bucket_{i:05d}.bin" for i in range(n_buckets)]
-        files = [open(bp, "wb") for bp in bucket_paths]
-        try:
-            # パス 1: バケットへの振り分け。読み込み用のバッファは 1 回だけ確保して使い回す
-            t0 = time.monotonic()
-            buf = np.empty((min(chunk_records, max(counts)), RECORD), dtype=np.uint8)
-            wbuf = np.empty((WRITE_CHUNK, RECORD), dtype=np.uint8)
-            for path, total in zip(inputs, counts):
-                with open(path, "rb", buffering=0) as f:
-                    done = 0
-                    while done < total:
-                        n = min(len(buf), total - done)
-                        chunk = buf[:n]
-                        read_exact(f, chunk)
-                        if eval_only:
-                            chunk[:, EVAL_ONLY_OFS] = 1 if path in eval_only else 0
-                        if dedup is not None:
-                            ids = (sfen_hash(chunk, seed) % np.uint64(n_buckets)).astype(np.uint16)
-                        else:
-                            ids = rng.integers(0, n_buckets, size=n).astype(np.uint16)
-                        # バケット番号 (16 bit) の安定ソートは基数ソートになる (64 bit の整数より数倍速い)
-                        order = np.argsort(ids, kind="stable")
-                        sizes = np.bincount(ids, minlength=n_buckets)
-                        del ids
-                        bounds = np.zeros(n_buckets + 1, dtype=np.int64)
-                        np.cumsum(sizes, out=bounds[1:])
-                        bucket_sizes += sizes
-                        for b in np.flatnonzero(sizes).tolist():
-                            write_rows(files[b], chunk, order[bounds[b]:bounds[b + 1]], wbuf)
-                        del order
-                        done += n
-                        n_in += n
-                    log.info("振り分け: %s (%d 局面) 済 %.0fs", path, total, time.monotonic() - t0)
-            chunk = None  # buf の一部を指したままだと、del しても buf のメモリが空かない
-            del buf, wbuf, chunk
-        finally:
-            for f in files:
-                f.close()
-
-        # パス 2: バケットごとにシャッフルして出力。読み込み用のバッファは最大のバケットに合わせて確保する
-        # (大きすぎるバケットはさらに小分けにするので、予定の RESPLIT_SLACK 倍まで。小分けにできないほど
-        #  同じ局面が多いときだけ、その大きさに広げる)
-        limit = int(budget_records * RESPLIT_SLACK) if budget_records else None
-        order = rng.permutation(n_buckets)  # バケットの出力順もランダムにする
-        cap = int(bucket_sizes.max()) if limit is None else min(int(bucket_sizes.max()), limit)
-        state = {"bbuf": np.empty((max(1, cap), RECORD), dtype=np.uint8), "n_out": 0, "resplit": 0, "big": 0}
-
-        def process(bp: Path, size: int, level: int, out) -> None:
-            if limit is not None and size > limit and level < 4:
-                k = min(MAX_OPEN_BUCKETS, max(2, math.ceil(size / budget_records)))
-                subs, sub_sizes = split_bucket(bp, size, k, dedup is not None, seed, level + 1, rng, chunk_records)
-                state["resplit"] += 1
-                # 小分けにしても小さくならない (同じ局面がほとんど) なら、それ以上は分けない
-                next_level = level + 1 if int(sub_sizes.max()) < 0.9 * size else 4
-                for j in rng.permutation(k).tolist():
-                    process(subs[j], int(sub_sizes[j]), next_level, out)
-                return
-            if size > len(state["bbuf"]):
-                state["big"] = max(state["big"], size)
-                state["bbuf"] = None
-                state["bbuf"] = np.empty((size, RECORD), dtype=np.uint8)
-            arr = state["bbuf"][:size]
-            read_records_into(bp, arr)
-            if dedup is not None:
-                arr = dedup(arr)
-            if eval_only:
-                finish_eval_only(arr, lam_eval)
-            perm = rng.permutation(len(arr))
-            write_permuted(out, arr, perm)
-            state["n_out"] += len(arr)
-            del arr, perm
-            bp.unlink()
-
-        with open(output, "wb") as out:
-            for k, b in enumerate(order, 1):
-                process(bucket_paths[b], int(bucket_sizes[b]), 0, out)
-                if k % max(1, n_buckets // 20) == 0 or k == n_buckets:
-                    log.info("シャッフル出力: %d/%d バケット %.0fs", k, n_buckets, time.monotonic() - t0)
-        n_out = state["n_out"]
-        if state["resplit"]:
-            log.info("大きすぎるバケット %d 個は、さらに小分けにして処理しました", state["resplit"])
-        if state["big"]:
-            log.warning("同じ局面がとても多いバケットがあり、%d 局面 (%.1f GiB) を 1 度にメモリで処理しました",
-                        state["big"], state["big"] * RECORD / 2**30)
-    return n_in, n_out
+def check_space(total_bytes: int, plan: BucketPlan | None, out_dir: Path, dedup: bool, skip: bool) -> None:
+    """始める前に、一時ファイルと出力の分のディスクの空きがあるかを確かめる。"""
+    needs = []
+    out_bytes = total_bytes
+    if plan is not None:
+        needs.append((plan.tmpdir, total_bytes, "一時ファイル"))
+        if volume_of(plan.tmpdir)[0] == volume_of(out_dir)[0]:
+            # 一時ファイルは書き出した分から消すので、同時に要るのはバケット 1 つ分だけ
+            out_bytes = min(total_bytes, int(plan.budget_records * RESPLIT_SLACK) * RECORD)
+            dedup = False
+    if not dedup:
+        needs.append((out_dir, out_bytes, "出力"))
+    elif not skip and shutil.disk_usage(volume_of(out_dir)[1]).free < out_bytes:
+        log.warning("出力先 %s の空きが入力の合計 (%.1f GiB) より少ないので、重複があまり減らないと途中で足りなくなります",
+                    out_dir, out_bytes / 2**30)
+    check_disk_space(needs, skip)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -854,7 +499,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--memory-mib", type=int, default=4096,
                    help="メモリ上で一括シャッフルするかを決める目安 (MiB)。入力合計がこの 1/3 以下 (--dedup 時は 1/4 以下) なら"
                         "メモリ上で一括シャッフル、それより大きければバケットに分けて外部シャッフル "
-                        "(判定は以前の版と同じなので同じ seed なら同じ結果になる。実際に使うメモリはこの値の約 3/4 まで。"
+                        "(同じ seed でも、この値を変えると並びが変わることがある。実際に使うメモリはこの値の約 3/4 まで。"
                         "並べ替えだけなら約 4 割まで)")
     p.add_argument("--tmpdir", type=Path, default=None,
                    help="一時ファイルの置き場所 (省略時は出力ファイルと同じディレクトリ)")
@@ -879,7 +524,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dedup-result", choices=["sample", "majority"], default="sample",
                    help="集計系 (mean/trimmed/median) で、まとめた局面の game_result の決め方。"
                         "sample=重複から 1 件を無作為に選んだ勝敗 (期待値が実際の勝率と一致する), "
-                        "majority=多数決 (以前の動作。互角に近い局面でも勝ち/負けに丸められる)")
+                        "majority=多数決 (互角に近い局面でも勝ち/負けに丸められる)")
     p.add_argument("--eval-only", type=Path, nargs="+", default=[], metavar="PSV",
                    help="勝敗が実際の対局の結果でない入力 (--output-branch / --output-better / psv_rescore.py の出力など。"
                         "ワイルドカードも可)。出力には含め、同じ局面の score の集計にも使うが、"
@@ -892,34 +537,34 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lambda-scope", choices=["both", "dup", "eval-only"], default="both",
                    help="--lambda を適用する局面。dup=試合の勝率を混ぜた重複局面 (--dedup-result-prior が必要), "
                         "eval-only=実際の対局のレコードがない --eval-only の局面, both=両方")
+    p.add_argument("--no-disk-check", action="store_true",
+                   help="始める前のディスクの空きの確認をしない (圧縮したドライブなど、足りると分かっているとき)")
     p.add_argument("--force", action="store_true", help="出力ファイルが既にあっても上書きする")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%H:%M:%S")
 
+    mem = check_memory_mib(args.memory_mib)
+    mode = args.dedup_mode or "first"
     if args.eval_only and not args.inputs and not args.input_list:
         raise SystemExit("--eval-only のほかに、実際の対局の入力 PSV を指定してください")
-    inputs = collect_inputs(args.inputs, args.input_list, log.warning)
+    inputs = collect_inputs(args.inputs, args.input_list)
     eval_only: set[Path] = set()
     if args.eval_only:
-        eo = collect_inputs(args.eval_only, None, log.warning)
+        eo = collect_inputs(args.eval_only, None)
         both = sorted(set(inputs) & set(eo))
         if both:
             raise SystemExit(f"同じファイルが入力と --eval-only の両方にあります: {both[0]}")
         inputs = inputs + eo
         eval_only = set(eo)
-        if (args.dedup or args.dedup_mode is not None) and (args.dedup_mode or "first") not in ("mean", "trimmed", "median"):
+        if (args.dedup or args.dedup_mode is not None) and mode not in AGG_MODES:
             raise SystemExit("--eval-only で重複をまとめるときは、--dedup-mode mean / trimmed / median にしてください "
                              "(first / maxabs は 1 件をそのまま残すので、勝敗を分けて扱えません)")
     output = args.output.resolve()
-    for x in inputs:
-        if x == output:
-            raise SystemExit(f"入力と出力が同じファイルです: {x}")
-    if output.exists() and not args.force:
-        raise SystemExit(f"出力ファイルが既にあります (上書きするなら --force): {output}")
+    check_outputs([output], inputs + list(args.input_list or []), args.force)
     if args.dedup_result_prior < 0:
         raise SystemExit("--dedup-result-prior は 0 以上を指定してください")
-    if args.dedup_result_prior > 0 and (args.dedup_mode or "first") not in ("mean", "trimmed", "median"):
+    if args.dedup_result_prior > 0 and mode not in AGG_MODES:
         raise SystemExit("--dedup-result-prior は --dedup-mode mean / trimmed / median と組み合わせてください")
     if not 0.0 <= args.dedup_trim < 50.0:
         raise SystemExit("--dedup-trim は 0 以上 50 未満で指定してください")
@@ -952,8 +597,7 @@ def main(argv: list[str] | None = None) -> int:
     if lam_eo:
         lam_eval = functools.partial(apply_lambda_eval_only, lam=args.lam, scale=args.dedup_scale, stats=lam_stats)
     if args.dedup or args.dedup_mode is not None:
-        mode = args.dedup_mode or "first"
-        # 勝敗の無作為抽出には、並べ替えとは別の乱数列を使う (同じ seed なら並べ替えの結果は以前と変わらない)
+        # 勝敗の無作為抽出には、並べ替えとは別の乱数列を使う (--dedup-result を変えても並べ替えの結果が変わらない)
         result_rng = np.random.default_rng([seed & MASK64, 0x5EED])
         dedup = functools.partial(dedup_records, mode=mode, trim_pct=args.dedup_trim,
                                   space=args.dedup_space, scale=args.dedup_scale,
@@ -964,9 +608,9 @@ def main(argv: list[str] | None = None) -> int:
         desc = mode
         if mode == "trimmed":
             desc += f" {args.dedup_trim:g}%"
-        if mode in ("mean", "trimmed", "median") and args.dedup_space == "winrate":
+        if mode in AGG_MODES and args.dedup_space == "winrate":
             desc += f" (winrate, scale={args.dedup_scale:g})"
-        if mode in ("mean", "trimmed", "median"):
+        if mode in AGG_MODES:
             desc += f" 詰みの食い違い={args.dedup_mate_conflict} 勝敗={args.dedup_result}"
         if args.dedup_result_prior > 0:
             desc += f" 試合の勝率を混ぜる K={args.dedup_result_prior:g}"
@@ -986,7 +630,6 @@ def main(argv: list[str] | None = None) -> int:
     counts = [record_count(x) for x in inputs]
     total = sum(counts)
     total_bytes = total * RECORD
-    mem = args.memory_mib * 1024 * 1024
     rng = np.random.default_rng(seed)
     log.info("入力 %d ファイル, %d 局面 (%.2f GiB), seed=%d", len(inputs), total,
              total_bytes / 2**30, seed)
@@ -995,42 +638,27 @@ def main(argv: list[str] | None = None) -> int:
         log.info("勝敗を使わない入力 (--eval-only): %d ファイル, %d 局面 (%s)", len(eval_only), n_eo,
                  ", ".join(x.name for x in inputs if x in eval_only))
 
+    # 1 回に処理する大きさの何倍のメモリを使うとみなすか (実測のピークは約 1.3 倍と約 2.9 倍で、余裕がある)
+    plan = plan_buckets(total, mem, 4 if dedup is not None else 3, args.tmpdir or output.parent)
+    if plan is not None:
+        log.info("外部シャッフル: %d バケット (1 バケット約 %.0f MiB), 一時ディレクトリ %s",
+                 plan.n_buckets, total_bytes / plan.n_buckets / 2**20, plan.tmpdir)
+    check_space(total_bytes, plan, output.parent, dedup is not None, args.no_disk_check)
+
     t0 = time.monotonic()
-    tmp_out = output.with_name(output.name + ".tmp")
+    sh = Shuffler(rng, dedup, eval_only, lam_eval)
     try:
-        # メモリ上で一括にするか・バケットの数の判定は、同じ seed で以前の版と同じ結果になるよう以前のままにする
-        # (1,500 万局面での実測のピークは、以前の版は並べ替えだけなら入力の約 2.3 倍、重複除去ありは最大約 4 倍
-        #  だった。今の版は約 1.3 倍と約 2.9 倍なので、この倍率には余裕がある)
-        factor = 4 if dedup is not None else 3
-        if total_bytes * factor <= mem:
-            n_in, n_out = shuffle_in_memory(inputs, counts, tmp_out, rng, dedup, eval_only, lam_eval)
-        else:
-            # 1 バケットの処理でも上と同じ倍率のメモリを使うので、1 バケットを mem / factor 以下にする
-            n_buckets = max(2, math.ceil(total_bytes * factor / mem))
-            # 一時ファイルを同時に開くので、バケットは OS のファイル数の上限 (Linux 既定 1024) に収まる数にする。
-            # それより多く要るとき (入力がとても大きいか --memory-mib が小さいとき) は、パス 2 でバケットを
-            # さらに小分けにする (以前はエラーで止まっていた)
-            budget_records = max(1, mem // factor // RECORD)
-            if n_buckets > MAX_OPEN_BUCKETS:
-                log.info("バケットが %d 個要るので、%d 個に分けてから、それぞれをさらに小分けにします", n_buckets, MAX_OPEN_BUCKETS)
-                n_buckets = MAX_OPEN_BUCKETS
-            chunk_records = max(1024, mem // 4 // RECORD)
-            tmpdir = (args.tmpdir or output.parent).resolve()
-            tmpdir.mkdir(parents=True, exist_ok=True)  # 無ければ作る
-            log.info("外部シャッフル: %d バケット (1 バケット約 %.0f MiB), 一時ディレクトリ %s",
-                     n_buckets, total_bytes / n_buckets / 2**20, tmpdir)
-            n_in, n_out = shuffle_external(inputs, counts, tmp_out, rng, dedup, seed, n_buckets,
-                                           chunk_records, tmpdir, eval_only, budget_records, lam_eval)
-        os.replace(tmp_out, output)
+        with replacing(output) as tmp_out, open(tmp_out, "wb") as f:
+            if plan is None:
+                shuffle_in_memory(inputs, counts, f, sh)
+            else:
+                shuffle_external(inputs, counts, f, sh, seed, plan)
     except MemoryError:
-        tmp_out.unlink(missing_ok=True)
         raise SystemExit(
             "メモリが足りません。--memory-mib を今の半分くらいに下げて実行し直してください "
             "(バケットが増えて 1 回に処理する量が減るので、使うメモリが減ります)。"
             "ほかにメモリを使っているプログラムがあれば閉じてください") from None
-    except BaseException:
-        tmp_out.unlink(missing_ok=True)
-        raise
+    n_in, n_out = total, sh.n_out
 
     msg = f"完了: {n_out} 局面 → {output} ({time.monotonic() - t0:.0f}s)"
     if dedup is not None:
