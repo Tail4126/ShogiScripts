@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import gc
 import io
@@ -175,6 +176,30 @@ class OptionTests(Base):
     def test_seed_does_not_repeat_after_a_million_games(self) -> None:
         self.assertNotEqual(selfplay.game_rng(5, 0, 1_000_003).random(), selfplay.game_rng(6, 0, 0).random())
         self.assertEqual(selfplay.game_rng(5, 0, 9).random(), random.Random(5 * 1_000_003 + 9).random())
+
+
+class RandomOpeningTests(Base):
+    def test_only_even_numbers_are_accepted(self) -> None:
+        for text, want in (("0", (0, 0)), ("2", (2, 2)), ("10-16", (10, 16)), ("0-4", (0, 4))):
+            self.assertEqual(selfplay.parse_even_ply_range(text), want)
+        for text in ("1", "1-2", "2-3", "11-15"):
+            with self.assertRaisesRegex(argparse.ArgumentTypeError, "偶数"):
+                selfplay.parse_even_ply_range(text)
+
+    def test_only_even_plies_are_played(self) -> None:
+        """範囲の中の偶数がすべて選ばれ、奇数は選ばれない (教師の最初の局面の手数 = ランダム手の数 + 1)。"""
+        kifu = self.dir / "a.jsonl"
+        self.run_main(selfplay, *PLAY, "--games", 60, "--random-opening-ply", "2-6",
+                      "--output", self.dir / "a.psv", "--kifu-out", kifu)
+        self.assertEqual(self.random_plies(kifu), {2, 4, 6})
+
+    @staticmethod
+    def random_plies(kifu: Path) -> set[int]:
+        got = set()
+        for line in kifu.read_text(encoding="utf-8").splitlines():
+            game = json.loads(line)
+            got.add(game["plies"][0]["ply"] - 1)
+        return got
 
 
 class SelfplayResumeTests(Base):

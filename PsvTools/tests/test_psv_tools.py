@@ -421,6 +421,20 @@ class CshogiTest(ToolTest):
             b.push(m)
         return a
 
+    def test_share_in_check(self) -> None:
+        """王手の局面の割合 (4 局面のうち、飛車の利きが玉に当たっているのは 1 局面)。"""
+        a = np.zeros(4, dtype=REC)
+        buf = np.zeros(32, dtype=np.uint8)
+        for i, turn in enumerate("wbbb"):
+            rook = "4R4" if i == 0 else "3R5"
+            board = cshogi.Board(f"4k4/9/9/9/{rook}/9/9/9/4K4 {turn} r2b4g4s4n4l18p 1")
+            self.assertEqual(board.is_check(), i == 0)
+            board.to_psfen(buf)
+            a[i] = (buf, 0, 0, 10 + i, 0, 0)
+        rc, text = self.run_tool(psv_check, self.save("c.psv", a), "--sample", 0, "--positions-only")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("王手の局面    25.00% (1 / 4 局面。", text)
+
     def test_check_positions(self) -> None:
         games = [self.real_game(1, 30, 1), self.real_game(31, 25, 1), self.real_game(1, 40, -1)]
         psv = self.save("a.psv", np.concatenate(games))
