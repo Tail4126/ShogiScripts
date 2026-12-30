@@ -53,12 +53,12 @@ FL_CUTOFF, FL_PV, FL_EXPLORE, FL_DEEP = 1, 2, 4, 8  # FL_DEEP : 深いノード�
 LOW_PLY_HISTORY_SIZE = 5
 # 1..LOW_PLY_HISTORY_SIZE の最小公倍数 (Design の lowply の列で使う。SIZE=5 なら 60)
 LOWPLY_LCM = functools.reduce(lambda a, b: a * b // math.gcd(a, b), range(1, LOW_PLY_HISTORY_SIZE + 1), 1)
-# movepick.cpp のしきい値 (やねうら王のソースに合わせること。いまは本家 10.00beta (78a977e) と同じ値)
+# movepick.cpp のしきい値 (やねうら王のソースに合わせること。いまは本家 10.00beta (6e4dbaf) と同じ値)
 GOOD_QUIET_THRESHOLD = -14000  # next_move() の goodQuietThreshold
 PARTIAL_SORT_COEF = -3560      # partial_insertion_sort(cur, endCur, -3560 * depth)
 CHECK_SEE = -75                # 王手ボーナスの条件 pos.see_ge(m, -75) (学習用ログの check も同じ条件で記録する)
 
-# 元の quiet 手のスコアの係数 (検算・比較用)。本家 10.00beta (78a977e) の式 (Q8 の 512 / 256 を整数に直したもの)
+# 元の quiet 手のスコアの係数 (検算・比較用)。本家 10.00beta (6e4dbaf) の式 (Q8 の 512 / 256 を整数に直したもの)
 #   2*main + 2*pawn + ch0 + ch1 + ch2 + ch3 + ch5 + 16384*(王手 && see_ge(-75))
 #   + 20*(threat_from - threat_to) + 8*lowPly/(1+ply)
 #   threat_from / threat_to は「移動元 / 移動先が、動かす駒より価値の低い敵駒の利きにあれば PieceValue[pt]」

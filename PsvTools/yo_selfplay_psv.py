@@ -9,7 +9,7 @@
    先手用と後手用に別々のエンジンプロセスを使う。--swap-colors で 1 局ごとに先後を入れ替える)。
    各手番で ``go nodes|movetime|depth`` (または持ち時間制・フィッシャールールの ``go btime .. wtime ..``) を送り、
    bestmove 直前の評価値 (手番側視点) を記録する。
-   序盤の多様化: 開始局面から ``--random-opening-ply`` 手 (既定 2 手) をランダムな合法手で進め、
+   序盤の多様化: 開始局面から ``--random-opening-ply`` 手 (既定 2 手。偶数だけ) をランダムな合法手で進め、
    さらに ``--threads`` (既定 4) のマルチスレッド探索の非決定性で棋譜を散らす。
 2. 終局したら、同じインスタンス・同じ置換表のまま、最後にエンジンが指した局面から
    開始局面へ向かって 1 局面ずつ解析し直す (思考量は --analysis-* 、省略時は対局時と同じ)。
@@ -553,8 +553,9 @@ def play_game(engines: Engines, cfg: argparse.Namespace, rng: random.Random,
     for e in unique_engines(engines):
         e.new_game(cfg.isready_each_game)
 
+    # ランダム手は偶数手だけ指す (奇数手だと、開始局面の手番側が 1 手多くランダムに指して不利になる)
     lo, hi = cfg.random_opening_ply
-    for _ in range(rng.randint(lo, hi)):
+    for _ in range(rng.randrange(lo, hi + 1, 2)):
         legal = sorted(board.legal_usi())  # 並べ替えて、盤面処理の実装によらず同じ seed で同じ序盤にする
         if cfg.random_opening_pieces == "pawn-rook":
             # 歩と飛車の移動だけ (駒打ちは除く)。一度飛車を動かした側は歩だけ
@@ -2368,7 +2369,8 @@ def load_start_lines(path: Path | None) -> list[str]:
     return lines
 
 
-def parse_ply_range(s: str) -> tuple[int, int]:
+def parse_even_ply_range(s: str) -> tuple[int, int]:
+    """'N' か 'MIN-MAX' を (MIN, MAX) にする。どちらも偶数だけ。"""
     try:
         if "-" in s:
             a, b = (int(x) for x in s.split("-", 1))
@@ -2378,6 +2380,9 @@ def parse_ply_range(s: str) -> tuple[int, int]:
         raise argparse.ArgumentTypeError(f"N か MIN-MAX の形式で指定してください: {s!r}") from None
     if a < 0 or b < a:
         raise argparse.ArgumentTypeError(f"不正な範囲です: {s!r}")
+    if a % 2 or b % 2:
+        raise argparse.ArgumentTypeError(
+            f"偶数で指定してください (先手と後手のランダム手を同じ数にするため。例 10 や 10-16): {s!r}")
     return a, b
 
 
@@ -2482,9 +2487,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--startpos-order", choices=["random", "cycle", "first"], default="random",
                    help="開始局面ファイルからの選び方。random=毎局ランダム, cycle=局番号の順に 1 行ずつ "
                         "(各局面をほぼ同じ局数ずつ指す。やり直した対局の分だけ少しずれる), first=常に先頭の行")
-    p.add_argument("--random-opening-ply", type=parse_ply_range, default="2", metavar="N|MIN-MAX",
-                   help="開始局面から N 手をランダムな合法手で進める。'1-2' のように書くと局ごとに "
-                        "1〜2 手からランダムに選ぶ。0 で無効 (これらの手の局面は教師に含めない)")
+    p.add_argument("--random-opening-ply", type=parse_even_ply_range, default="2", metavar="N|MIN-MAX",
+                   help="開始局面から N 手をランダムな合法手で進める。'10-16' のように書くと局ごとに 10〜16 手の偶数 "
+                        "(10, 12, 14, 16) からランダムに選ぶ。先手と後手のランダム手が同じ数になるように、偶数だけ指定できる。"
+                        "0 で無効 (これらの手の局面は教師に含めない。multipv は --record-random-moves を参照)")
     p.add_argument("--random-opening-pieces", choices=["any", "pawn-rook", "multipv"], default="any",
                    help="ランダム手の選び方。any=すべての合法手, pawn-rook=歩と飛車の移動だけ (駒打ちは除く) で、"
                         "一度飛車を動かした側はそれ以降のランダム手を歩だけにする (先手・後手それぞれ。"
@@ -2797,7 +2803,7 @@ def log_settings(cfg: argparse.Namespace, sample_bases: list[Path]) -> None:
              cfg.play_desc, cfg.analysis_go_args or "-", cfg.analysis_passes, cfg.analysis_order,
              cfg.threads, cfg.workers,
              "%d" % cfg.random_opening_ply[0] if cfg.random_opening_ply[0] == cfg.random_opening_ply[1]
-             else "%d〜%d" % cfg.random_opening_ply,
+             else "%d〜%d の偶数" % cfg.random_opening_ply,
              {"pawn-rook": " (歩と飛車のみ、飛車を動かした側は歩のみ)",
               "multipv": f" (MultiPV {cfg.random_multipv} の上位から、最善手との差 {cfg.random_multipv_diff}cp 以内、"
                          f"go {cfg.random_multipv_go_args})"}.get(cfg.random_opening_pieces, ""))

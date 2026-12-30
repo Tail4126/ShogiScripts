@@ -13,7 +13,8 @@
                   終わりより大きい手数から始まると、gamePly だけでは見落とす。--kifu を渡せば見分けられる)
   3. 局面       : 抜き出した局面 (--sample) について、PackedSfen を読み直して同じバイト列に戻るか、
                   記録された指し手がその局面で合法か、指し手を指した局面が次のレコードの局面と一致するか
-                  (cshogi が必要。--sample 0 で全局面)
+                  (cshogi が必要。--sample 0 で全局面)。あわせて、手番側の玉に王手がかかっている局面の割合も表示する
+                  (BulletOu の skip_in_check で学習に使わない局面。異常ではない)
   4. 棋譜       : --kifu を渡すと、JSONL の各局の「書き出した局面数」と PSV の各局の局面数を位置合わせして突き合わせる
                   (yo_selfplay_psv.py は PSV と JSONL に同じ順で 1 局ずつ書く)。JSONL が PSV の後ろの方だけに
                   対応している (前半を --kifu-out なしで生成した) のは問題にしない。
@@ -283,7 +284,7 @@ def check_block(path: str, total: int, start: int, stop: int, idx: np.ndarray | 
     chain なら、指し手を指した局面が次のレコードの局面と一致するかも調べる。split_points は、手数が続いていても
     別の対局の始まりだと分かっている局面の番号 (check_kifu)。
 
-    戻り値: (種類ごとの件数, 種類ごとの例 (MAX_SHOW 件まで), 壊れたレコードの番号)
+    戻り値: (種類ごとの件数, 種類ごとの例 (MAX_SHOW 件まで), 壊れたレコードの番号, 王手がかかっている局面の数)
     """
     import cshogi
 
@@ -307,6 +308,7 @@ def check_block(path: str, total: int, start: int, stop: int, idx: np.ndarray | 
     cnt = {"bad": 0, "rt": 0, "ill": 0, "next": 0}
     ex: dict[str, list[str]] = {k: [] for k in cnt}
     bad: list[int] = []
+    n_in_check = 0
     for k, i in enumerate(idx_l):
         o = 40 * k
         ps = rb[o:o + 32]
@@ -330,6 +332,7 @@ def check_block(path: str, total: int, start: int, stop: int, idx: np.ndarray | 
             if len(ex["rt"]) < MAX_SHOW:
                 ex["rt"].append(f"局面 {i:,}")
             continue
+        n_in_check += board.is_check()
         m16 = rb[o + 34] | (rb[o + 35] << 8)
         if m16 == 0:  # 投了・宣言勝ち・時間切れの局面
             continue
@@ -349,12 +352,12 @@ def check_block(path: str, total: int, start: int, stop: int, idx: np.ndarray | 
                 bad.append(i)
                 if len(ex["next"]) < MAX_SHOW:
                     ex["next"].append(f"局面 {i:,} → {i + 1:,}")
-    return cnt, ex, np.array(bad, dtype=np.int64)
+    return cnt, ex, np.array(bad, dtype=np.int64), n_in_check
 
 
 def check_positions(path: Path, total: int, sample: int, probs: Problems, seed: int, jobs: int = 0,
-                    chain: bool = True, split_points: np.ndarray | None = None) -> int:
-    """抜き出した局面を cshogi で調べる。調べた局面数を返す (cshogi がなければ -1)。
+                    chain: bool = True, split_points: np.ndarray | None = None) -> tuple[int, int]:
+    """抜き出した局面を cshogi で調べる。(調べた局面数, そのうち王手がかかっている局面の数) を返す (cshogi がなければ (-1, 0))。
 
     調べる局面が多いとき (--sample 0 など) は、jobs 個 (0 なら CPU の数) のプロセスで並列に調べる。
     結果 (件数・例・修復で取り除く局) は 1 つのプロセスで調べたときと同じ。
@@ -362,7 +365,7 @@ def check_positions(path: Path, total: int, sample: int, probs: Problems, seed: 
     try:
         import cshogi  # noqa: F401
     except ImportError:
-        return -1
+        return -1, 0
     if sample <= 0 or sample >= total:
         n = total
         tasks = [(a, min(total, a + CHECK_BLOCK), None) for a in range(0, total, CHECK_BLOCK)]
@@ -410,7 +413,9 @@ def check_positions(path: Path, total: int, sample: int, probs: Problems, seed: 
         print(file=sys.stderr)
     cnt = {"bad": 0, "rt": 0, "ill": 0, "next": 0}
     ex_all: dict[str, list[str]] = {k: [] for k in cnt}
-    for c, e, bad in results:  # type: ignore[misc]
+    n_in_check = 0
+    for c, e, bad, m in results:  # type: ignore[misc]
+        n_in_check += m
         for key in cnt:
             cnt[key] += c[key]
             ex_all[key].extend(e[key][: MAX_SHOW - len(ex_all[key])])
@@ -419,7 +424,7 @@ def check_positions(path: Path, total: int, sample: int, probs: Problems, seed: 
     probs.add("PackedSfen を読み直すと別のバイト列になる", cnt["rt"], ex_all["rt"])
     probs.add("記録された指し手がその局面で合法でない", cnt["ill"], ex_all["ill"])
     probs.add("指し手を指した局面が次のレコードの局面と違う", cnt["next"], ex_all["next"])
-    return n
+    return n, n_in_check
 
 
 class KifuCheck:
@@ -608,13 +613,15 @@ def main(argv: list[str] | None = None) -> int:
     print("|score| の分布 " + " / ".join(f"{lb}: {100 * h / total:.1f}%" for lb, h in zip(labels, hist)))
 
     if args.sample >= 0:
-        n_checked = check_positions(path, total, args.sample, probs, args.seed, args.jobs,
-                                    not args.positions_only, split_points)
+        n_checked, n_in_check = check_positions(path, total, args.sample, probs, args.seed, args.jobs,
+                                                not args.positions_only, split_points)
         if n_checked < 0:
             print("\n局面の検査: cshogi がないので飛ばしました (pip install cshogi)")
         else:
             print(f"\n局面の検査: {fmt_n(n_checked)} 局面を cshogi で調べました "
                   "(PackedSfen の読み直し / 指し手の合法性" + ("" if args.positions_only else " / 次の局面とのつながり") + ")")
+            print(f"王手の局面    {100 * n_in_check / max(1, n_checked):.2f}% ({fmt_n(n_in_check)} / {fmt_n(n_checked)} 局面。"
+                  "BulletOu の skip_in_check で学習に使わない分)")
 
     if k is not None:
         k.report()
