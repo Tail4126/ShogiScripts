@@ -81,6 +81,46 @@ def king_ok(arr: np.ndarray) -> np.ndarray:
     return ((arr[:, 0] >> 1) < 81) & ((arr[:, 1] & 0x7F) < 81)
 
 
+def require_cshogi(option: str) -> None:
+    """option に cshogi が要ることを、長い処理を始める前に確かめる。"""
+    try:
+        import cshogi  # noqa: F401
+    except ImportError:
+        raise SystemExit(f"{option} には cshogi が必要です (pip install cshogi)") from None
+
+
+def check_flags(sfens: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """PackedSfen (n, 32 以上) の局面ごとに、(手番側の玉に王手がかかっているか, 読めるか) を cshogi で調べる。
+
+    別のプロセスからも呼ぶ。読めない局面 (玉の升が範囲外・40 バイトすべて 0 など) は、王手でないとする。
+    """
+    import cshogi
+
+    board = cshogi.Board()
+    set_psfen, is_check = board.set_psfen, board.is_check
+    check = np.zeros(len(sfens), dtype=bool)
+    readable = king_ok(sfens) & ((sfens[:, 0] >> 1) != (sfens[:, 1] & 0x7F))  # 玉が 2 つとも同じ升 (すべて 0 など) は壊れている
+    rows = np.ascontiguousarray(sfens[:, :SFEN_BYTES])
+    for i in np.flatnonzero(readable).tolist():
+        try:
+            set_psfen(rows[i])
+        except (RuntimeError, ValueError):
+            readable[i] = False
+        else:
+            check[i] = is_check()
+    return check, readable
+
+
+def cpu_count() -> int:
+    """このプロセスが使える CPU の数 (Python 3.13 以降は os.process_cpu_count で、CPU の割り当ても考える)。"""
+    return getattr(os, "process_cpu_count", os.cpu_count)() or 1
+
+
+def pool_size(jobs: int) -> int:
+    """--jobs の値から、使うプロセスの数を決める (0 なら CPU の数。Windows の ProcessPoolExecutor は 61 まで)。"""
+    return min(jobs if jobs > 0 else cpu_count(), 61)
+
+
 def looks_like_psv(path: Path) -> bool:
     """中身のあるファイルの先頭が PSV として読めるか (違う形式のファイルに追記しないための確認)。"""
     with open(path, "rb") as f:
@@ -816,12 +856,12 @@ class _Scatter:
 
 
 def iter_buckets(inputs: list[Path], counts: list[int], plan: BucketPlan, prefix: str, assign: AssignFn,
-                 prepare: Callable[[Path, np.ndarray], None] | None = None,
+                 prepare: Callable[[Path, np.ndarray], np.ndarray] | None = None,
                  order: Callable[[int], Iterable[int]] = range,
                  label: str = "集計", log_every: int = 10) -> Iterator[np.ndarray]:
     """入力を一時ファイル (バケット) に振り分け、1 つずつメモリに読んで返す。
 
-    prepare  読んだレコードを振り分ける前に書き換える (パスも渡す)
+    prepare  読んだレコードを振り分ける前に書き換える (パスも渡す)。戻り値のレコードだけを振り分ける
     order    k 個のバケットを処理する順番 (range なら番号順)
     予定の RESPLIT_SLACK 倍を超えたバケット (同じ局面がとても多いときや、数を MAX_OPEN_BUCKETS で抑えたとき) は、
     さらに小分けにする。小分けにしても小さくならない (1 つの局面ばかりの) ときは、そのまま 1 度に返す。
@@ -838,7 +878,7 @@ def iter_buckets(inputs: list[Path], counts: list[int], plan: BucketPlan, prefix
             for path, total in zip(inputs, counts):
                 for chunk in read_blocks(path, total, buf) if total else ():
                     if prepare is not None:
-                        prepare(path, chunk)
+                        chunk = prepare(path, chunk)
                     sc.add(chunk)
                 log.info("振り分け: %s (%d 局面) 済 %.0fs", path, total, time.monotonic() - t0)
             chunk = None  # buf の一部を指したままだと、del しても buf のメモリが空かない

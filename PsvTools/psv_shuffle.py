@@ -72,6 +72,17 @@ game_result の決め方 (``--dedup-result``):
   --eval-only の入力は、ほかの入力と同じく出力に含まれる (重複がなければそのまま出る)。
   見分けるために一時的に PSV の 40 バイト目 (padding) を使い、出力では 0 に戻す。
 
+学習に使わない局面を除く (``--skip-in-check``・``--max-abs V``):
+  --skip-in-check  手番側の玉に王手がかかっている局面を除く (cshogi が必要。--jobs 個のプロセスで並列に調べる)
+  --max-abs V      |score| が V 以上の局面を除く (BulletOu の score_drop_abs、psv_fit_scale.py の --max-abs と同じ条件)
+  BulletOu の score_drop_abs は (SFNNv20 を除き)、除く局面も重み 0 でバッチに入れるが、ここで除けばバッチが学習に効く局面で埋まる。
+  判定は入力の score で行う (--lambda などで変えた後の値は見ない)。重複をまとめるときは、
+  - 詰みスコアでない V 以上のレコード (やねうら王が優等局面に付ける値など) は、まとめる前に除く。同じ局面にほかの
+    レコードがあれば、残ったレコードだけでまとめる (平均に混ぜると、V 未満のずれた値になって残ってしまうため)
+  - 詰みスコアのレコードはまとめるときに使い、まとめた結果が詰みになった局面を除く (集計系では、詰みのレコードが
+    1 件でもある局面は出力されない。詰みのレコードだけを先に除くと、詰みのある局面が普通の評価値で残ってしまうため)
+  除いたレコードは一時ファイルにも書かない (まとめた後に除く詰みのレコードは別)。元の入力は変えない。
+
 出力の再現性: 同じ入力・同じ seed・同じ --memory-mib なら、出力はバイト単位で同じになる (版が変わっても同じにしている)。
 
 メモリ (1,500 万局面での実測のピーク):
@@ -100,16 +111,18 @@ import os
 import shutil
 import sys
 import time
+from collections import deque
+from concurrent.futures import Future, ProcessPoolExecutor
 from pathlib import Path
 from typing import IO, Callable
 
 import numpy as np
 
 from psvlib.psv_common import (MASK64, PADDING_OFS, RECORD, RESPLIT_SLACK, RESULT_OFS, SCORE_LIMIT, SCORE_OFS,
-                               VALUE_MATE_IN_MAX_PLY, AssignFn, BucketPlan, check_disk_space, check_memory_mib,
-                               check_outputs, collect_inputs, group_records, hash_assign, iter_buckets,
-                               new_write_buffer, plan_buckets, read_into, record_count, replacing, scores_of,
-                               volume_of, write_rows)
+                               SFEN_BYTES, VALUE_MATE_IN_MAX_PLY, AssignFn, BucketPlan, check_disk_space,
+                               check_flags, check_memory_mib, check_outputs, collect_inputs, group_records,
+                               hash_assign, iter_buckets, new_write_buffer, plan_buckets, pool_size, read_into,
+                               record_count, replacing, require_cshogi, scores_of, volume_of, write_rows)
 
 log = logging.getLogger("psv_shuffle")
 
@@ -409,26 +422,114 @@ DedupFn = Callable[[np.ndarray], np.ndarray]
 LambdaFn = Callable[[np.ndarray], None]
 
 
+FILTER_BLOCK = 1 << 16  # 除くかを 1 回に (1 つのプロセスが) 調べる局面数
+LOG_EVERY = 30.0  # 除く処理の進み具合を表示する間隔 (秒)
+
+
+class Filter:
+    """--skip-in-check と --max-abs。読んだレコードから、学習に使わないものを除く。使い終わったら close() する。"""
+
+    def __init__(self, max_abs: int | None, in_check: bool, dedup: bool, jobs: int, total: int) -> None:
+        self.max_abs, self.in_check, self.dedup, self.total = max_abs, in_check, dedup, total
+        self.jobs = pool_size(jobs) if in_check else 1
+        self.pool: ProcessPoolExecutor | None = None
+        self.n_seen = self.n_abs = self.n_check = self.n_bad = self.n_mate = 0
+        self.t0 = self.last_log = time.monotonic()
+
+    def close(self) -> None:
+        if self.pool is not None:
+            self.pool.shutdown(cancel_futures=True)
+            self.pool = None
+
+    def apply(self, arr: np.ndarray) -> np.ndarray:
+        """残すレコードを arr の前に詰めて、その範囲を返す (順番はそのまま。arr を書き換える)。"""
+        kept = 0
+        jobs: deque[tuple[int, int, np.ndarray, Future | None]] = deque()
+        if self.jobs > 1 and self.pool is None and len(arr) > FILTER_BLOCK:
+            self.pool = ProcessPoolExecutor(self.jobs)
+
+        def finish() -> None:
+            nonlocal kept
+            lo, hi, idx, fut = jobs.popleft()
+            if self.in_check and len(idx):
+                check, readable = fut.result() if fut is not None else check_flags(arr[idx])
+                self.n_check += int(np.count_nonzero(check))
+                self.n_bad += int(np.count_nonzero(~readable))
+                idx = idx[readable & ~check]
+            if kept < lo or len(idx) < hi - lo:
+                arr[kept:kept + len(idx)] = arr[idx]  # 右辺は先にコピーされる。書く所は、調べ終わった範囲の中
+            kept += len(idx)
+            self.n_seen += hi - lo
+            now = time.monotonic()
+            if now - self.last_log >= LOG_EVERY:
+                self.last_log = now
+                log.info("除く局面を調べています: %d/%d 局面 (%.1f%%) %.0fs", self.n_seen, self.total,
+                         100 * self.n_seen / max(1, self.total), now - self.t0)
+
+        for lo in range(0, len(arr), FILTER_BLOCK):
+            block = arr[lo:lo + FILTER_BLOCK]
+            keep = np.ones(len(block), dtype=bool)
+            if self.max_abs is not None:
+                a = np.abs(scores_of(block).astype(np.int32))
+                keep = a < self.max_abs
+                if self.dedup:
+                    keep |= a >= VALUE_MATE_IN_MAX_PLY  # 詰みは、まとめた後に drop_mates() で除く
+                self.n_abs += len(keep) - int(np.count_nonzero(keep))
+            idx = np.flatnonzero(keep) + lo
+            fut = self.pool.submit(check_flags, arr[idx, :SFEN_BYTES]) if self.pool is not None and len(idx) else None
+            jobs.append((lo, lo + len(block), idx, fut))
+            if fut is None or len(jobs) >= 3 * self.jobs:  # 渡したデータをためすぎない
+                finish()
+        while jobs:
+            finish()
+        return arr[:kept]
+
+    def drop_mates(self, arr: np.ndarray) -> np.ndarray:
+        """重複をまとめた結果が詰みになった局面を除く (--lambda で変えた score は詰みの範囲に入らない)。"""
+        if self.max_abs is None:
+            return arr
+        keep = np.abs(scores_of(arr).astype(np.int32)) < max(self.max_abs, VALUE_MATE_IN_MAX_PLY)
+        n = len(keep) - int(np.count_nonzero(keep))
+        self.n_mate += n
+        return arr[keep] if n else arr
+
+
 class Shuffler:
     """メモリに読んだレコードの 1 まとまり (全部か、バケット 1 つ) を、重複をまとめてから並べ替えて書く。"""
 
     def __init__(self, rng: np.random.Generator, dedup: DedupFn | None, eval_only: set[Path],
-                 lam_eval: LambdaFn | None) -> None:
+                 lam_eval: LambdaFn | None, filt: Filter | None = None) -> None:
         self.rng = rng
         self.dedup = dedup
         self.eval_only = eval_only
         self.lam_eval = lam_eval
+        self.filt = filt
         self.n_out = 0
+        self.n_dup = 0  # 重複をまとめて減った数
 
     def mark(self, path: Path, arr: np.ndarray) -> None:
         """--eval-only の入力のレコードに印を付ける (--eval-only を使わないときは padding に触らない)。"""
         if self.eval_only:
             arr[:, EVAL_ONLY_OFS] = 1 if path in self.eval_only else 0
 
+    def select(self, arr: np.ndarray) -> np.ndarray:
+        """--skip-in-check / --max-abs で、読んだレコードを減らす。"""
+        return arr if self.filt is None else self.filt.apply(arr)
+
+    def prepare(self, path: Path, arr: np.ndarray) -> np.ndarray:
+        self.mark(path, arr)
+        return self.select(arr)
+
     def reduce(self, arr: np.ndarray) -> np.ndarray:
         """重複をまとめ、--eval-only の印を消す。元の配列が要らなくなるので、呼ぶ側は戻り値で置き換えること。"""
+        if self.filt is not None:
+            self.filt.close()  # ここに来るのは全部の入力を調べ終わった後なので、プロセスのメモリを空ける
         if self.dedup is not None:
+            n = len(arr)
             arr = self.dedup(arr)
+            self.n_dup += n - len(arr)
+            if self.filt is not None:
+                arr = self.filt.drop_mates(arr)
         if self.eval_only:
             if self.lam_eval is not None:
                 self.lam_eval(arr)
@@ -447,6 +548,7 @@ def shuffle_in_memory(inputs: list[Path], counts: list[int], out: IO[bytes], sh:
     for path, part in read_into(inputs, counts, arr):
         sh.mark(path, part)
     del part
+    arr = sh.select(arr)
     arr = sh.reduce(arr)
     sh.write(out, arr)
 
@@ -458,7 +560,7 @@ def shuffle_external(inputs: list[Path], counts: list[int], out: IO[bytes], sh: 
     rng = sh.rng
     assign: AssignFn = hash_assign(seed) if sh.dedup is not None else (
         lambda chunk, k, level: rng.integers(0, k, size=len(chunk)))
-    buckets = iter_buckets(inputs, counts, plan, "psv_shuffle_", assign, sh.mark, lambda k: rng.permutation(k).tolist(),
+    buckets = iter_buckets(inputs, counts, plan, "psv_shuffle_", assign, sh.prepare, lambda k: rng.permutation(k).tolist(),
                            "シャッフル出力", 20)
     with contextlib.closing(buckets):
         for arr in buckets:
@@ -537,6 +639,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lambda-scope", choices=["both", "dup", "eval-only"], default="both",
                    help="--lambda を適用する局面。dup=試合の勝率を混ぜた重複局面 (--dedup-result-prior が必要), "
                         "eval-only=実際の対局のレコードがない --eval-only の局面, both=両方")
+    p.add_argument("--skip-in-check", action="store_true",
+                   help="手番側の玉に王手がかかっている局面を除く (cshogi が必要)")
+    p.add_argument("--max-abs", type=int, default=None, metavar="V",
+                   help="|score| が V 以上の局面を除く (BulletOu の score_drop_abs と同じ条件。判定は入力の score で行う。"
+                        "重複をまとめるときの扱いは先頭の説明を参照)")
+    p.add_argument("--jobs", type=int, default=0, metavar="N",
+                   help="--skip-in-check の判定に使うプロセスの数 (0 なら CPU の数。出力は変わらない)")
     p.add_argument("--no-disk-check", action="store_true",
                    help="始める前のディスクの空きの確認をしない (圧縮したドライブなど、足りると分かっているとき)")
     p.add_argument("--force", action="store_true", help="出力ファイルが既にあっても上書きする")
@@ -566,6 +675,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--dedup-result-prior は 0 以上を指定してください")
     if args.dedup_result_prior > 0 and mode not in AGG_MODES:
         raise SystemExit("--dedup-result-prior は --dedup-mode mean / trimmed / median と組み合わせてください")
+    if args.max_abs is not None and args.max_abs < 1:
+        raise SystemExit("--max-abs は 1 以上を指定してください")
+    if args.skip_in_check:
+        require_cshogi("--skip-in-check")
     if not 0.0 <= args.dedup_trim < 50.0:
         raise SystemExit("--dedup-trim は 0 以上 50 未満で指定してください")
     lam_dup = lam_eo = False
@@ -646,7 +759,12 @@ def main(argv: list[str] | None = None) -> int:
     check_space(total_bytes, plan, output.parent, dedup is not None, args.no_disk_check)
 
     t0 = time.monotonic()
-    sh = Shuffler(rng, dedup, eval_only, lam_eval)
+    filt = None
+    if args.skip_in_check or args.max_abs is not None:
+        filt = Filter(args.max_abs, args.skip_in_check, dedup is not None, args.jobs, total)
+        log.info("除く局面: %s", " と ".join(([f"|score| >= {args.max_abs}"] if args.max_abs is not None else [])
+                                         + (["王手がかかっている局面"] if args.skip_in_check else [])))
+    sh = Shuffler(rng, dedup, eval_only, lam_eval, filt)
     try:
         with replacing(output) as tmp_out, open(tmp_out, "wb") as f:
             if plan is None:
@@ -658,11 +776,14 @@ def main(argv: list[str] | None = None) -> int:
             "メモリが足りません。--memory-mib を今の半分くらいに下げて実行し直してください "
             "(バケットが増えて 1 回に処理する量が減るので、使うメモリが減ります)。"
             "ほかにメモリを使っているプログラムがあれば閉じてください") from None
-    n_in, n_out = total, sh.n_out
+    finally:
+        if filt is not None:
+            filt.close()
+    n_out = sh.n_out
 
     msg = f"完了: {n_out} 局面 → {output} ({time.monotonic() - t0:.0f}s)"
     if dedup is not None:
-        msg += f"  重複除去 {n_in - n_out} 件 ({(n_in - n_out) / max(1, n_in):.1%})"
+        msg += f"  重複除去 {sh.n_dup} 件 ({sh.n_dup / max(1, total):.1%})"
         if mate_stats:
             msg += f"  詰み優先 {mate_stats['mate']} 局面"
             if args.dedup_mate_conflict == "skip":
@@ -683,6 +804,19 @@ def main(argv: list[str] | None = None) -> int:
         msg += (f"  λ を見越した score {n_lam} 局面 (重複局面 {lam_stats.get('dup', 0)}、"
                 f"--eval-only {lam_stats.get('eval_only', 0)}。うち勝敗を引き分けにした {lam_stats.get('draw', 0)})")
     log.info(msg)
+    if filt is not None:
+        parts = []
+        if args.max_abs is not None:
+            parts.append(f"|score| >= {args.max_abs} のレコード {filt.n_abs} 件"
+                         + (" (詰みを除く)" if dedup is not None else ""))
+        if args.skip_in_check:
+            parts.append(f"王手の局面のレコード {filt.n_check} 件")
+        if args.max_abs is not None and dedup is not None:
+            parts.append(f"重複をまとめた結果が詰みの局面 {filt.n_mate}")
+        log.info("除いた数: %s", "、".join(parts))
+        if filt.n_bad:
+            log.warning("局面として読めないレコード %d 件も除きました。入力が壊れているかもしれません "
+                        "(psv_check.py --positions-only で調べられます)", filt.n_bad)
     return 0
 
 

@@ -34,6 +34,15 @@
   (局数・勝敗の向き・次の局面とのつながり) は意味がない (付けないと「問題があります」と出る)。
   --positions-only を付けると、形式と局面ごとの検査 (PackedSfen の読み直し・指し手の合法性) だけをする。
 
+局面数だけを数える (--count)
+  検査はせずに、全局面を数える。シャッフル後の学習用の PSV にも使える。
+    --skip-in-check : 手番側の玉に王手がかかっている局面を除く (BulletOu の skip_in_check。cshogi が必要)
+    --max-abs V     : |score| が V 以上の局面を除く (BulletOu の score_drop_abs。psv_fit_scale.py の --max-abs と同じ)
+  BulletOu は、skip_in_check の局面は読み飛ばして次の局面で埋めるが、score_drop_abs の局面は損失の重みを 0 にするだけで、
+  バッチの中の 1 局面として数える。このため、両方を指定したときは「残り」(学習に効く局面) のほかに、王手の局面だけを除いた数
+  (positions_per_superbatch を決めるときに使う数) も表示する。
+  (SFNNv20 の学習だけは、BulletOu dec8732 から score_drop_abs の局面も読み飛ばすので、「残り」を使う)
+
 使い方
   psv_check.py teacher_gen2.psv
   psv_check.py branch.psv --positions-only
@@ -42,6 +51,7 @@
   psv_check.py teacher_gen2.psv --target-games 1700000   (目標まであと何局かも表示)
   psv_check.py teacher_gen2.psv --kifu games_gen2.jsonl --fix
       → teacher_gen2.fixed.psv と games_gen2.fixed.jsonl に修復したものを書く
+  psv_check.py train.psv --count --skip-in-check --max-abs 31753   (学習に使う局面数を数える)
 
 元のファイルは読むだけで書き換えない。問題がなければ終了コード 0、問題があれば 1 (--fix で修復を書き出したときも 1)。
 
@@ -59,18 +69,18 @@ PackedSfen の玉の升が壊れている (81 以上) と cshogi がプロセス
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import time
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
 
 from psvlib.psv_common import (PADDING_OFS, RECORD, RESULT_OFS, SCORE_LIMIT, VALUE_MATE, VALUE_MATE_IN_MAX_PLY,
-                               Alignment, Kifu, Progress, align_games, check_outputs, copy_games, copy_kifu,
-                               is_game_start, looks_shuffled, open_records, plies_of, read_kifu, replacing,
-                               sample_indices, scores_of)
+                               Alignment, Kifu, Progress, align_games, check_flags, check_outputs, copy_games,
+                               copy_kifu, is_game_start, looks_shuffled, open_records, plies_of, pool_size, read_kifu,
+                               replacing, require_cshogi, sample_indices, scores_of)
 
 CHUNK = 1 << 22  # 1 回に調べるレコード数 (約 160 MiB)
 MAX_SHOW = 10  # 問題の例を何件まで表示するか
@@ -268,13 +278,42 @@ def legal_psv_move(board, m16: int) -> int:
     return move if move and board.is_legal(move) else 0
 
 
-def cpu_count() -> int | None:
-    """このプロセスが使える CPU の数 (Python 3.13 以降は os.process_cpu_count で、CPU の割り当ても考える)。"""
-    return getattr(os, "process_cpu_count", os.cpu_count)()
-
-
 CHECK_BLOCK = 1 << 16  # 局面の検査で 1 回に (1 つのプロセスが) 調べる局面数
 PARALLEL_MIN = 1 << 19  # この局面数以上を調べるときだけ複数のプロセスで並列に調べる
+
+
+def run_blocks(func: Callable[..., tuple], tasks: list[tuple], sizes: list[int], jobs: int, label: str) -> list[tuple]:
+    """func(*task) を順に、または (局面が多いとき) 並列に呼び、結果を tasks と同じ順で返す。sizes は進み具合の表示用。"""
+    n = sum(sizes)
+    n_jobs = min(pool_size(jobs), len(tasks))
+    t0 = last_print = time.monotonic()
+    results: list[tuple] = [()] * len(tasks)
+    done = 0
+
+    def show(force: bool = False) -> None:
+        nonlocal last_print
+        if force or time.monotonic() - last_print >= 1.0:
+            last_print = time.monotonic()
+            print(f"\r  {label} {100 * done / max(1, n):5.1f}% ({last_print - t0:.0f}s)", end="", file=sys.stderr)
+
+    if n_jobs > 1 and n >= PARALLEL_MIN:
+        print(f"  {label}: {n_jobs} プロセスで並列に調べます", file=sys.stderr)
+        with ProcessPoolExecutor(n_jobs) as ex:
+            futs = {ex.submit(func, *task): k for k, task in enumerate(tasks)}
+            for fut in as_completed(futs):
+                k = futs[fut]
+                results[k] = fut.result()
+                done += sizes[k]
+                show()
+    else:
+        for k, task in enumerate(tasks):
+            results[k] = func(*task)
+            done += sizes[k]
+            show()
+    if last_print > t0:
+        show(force=True)
+        print(file=sys.stderr)
+    return results
 
 
 def check_block(path: str, total: int, start: int, stop: int, idx: np.ndarray | None, chain: bool = True,
@@ -381,40 +420,12 @@ def check_positions(path: Path, total: int, sample: int, probs: Problems, seed: 
         near = splits[np.searchsorted(splits, lo):np.searchsorted(splits, hi, side="right")]
         return str(path), total, a, b, s, chain, frozenset(near.tolist())
 
-    n_jobs = jobs if jobs > 0 else (cpu_count() or 1)
-    n_jobs = min(n_jobs, len(tasks), 61)  # Windows の ProcessPoolExecutor は 61 プロセスまで
-    t0 = last_print = time.monotonic()
-    results: list[tuple | None] = [None] * len(tasks)
-    done = 0
-
-    def show(force: bool = False) -> None:
-        nonlocal last_print
-        if force or time.monotonic() - last_print >= 1.0:
-            last_print = time.monotonic()
-            print(f"\r  局面の検査 {100 * done / max(1, n):5.1f}% ({last_print - t0:.0f}s)", end="", file=sys.stderr)
-
-    if n_jobs > 1 and n >= PARALLEL_MIN:
-        print(f"  局面の検査: {n_jobs} プロセスで並列に調べます", file=sys.stderr)
-        with ProcessPoolExecutor(n_jobs) as ex:
-            futs = {ex.submit(check_block, *args_of(task)): k for k, task in enumerate(tasks)}
-            for fut in as_completed(futs):
-                k = futs[fut]
-                results[k] = fut.result()
-                a, b, s = tasks[k]
-                done += (b - a) if s is None else len(s)
-                show()
-    else:
-        for k, (a, b, s) in enumerate(tasks):
-            results[k] = check_block(*args_of((a, b, s)))
-            done += (b - a) if s is None else len(s)
-            show()
-    if last_print > t0:
-        show(force=True)
-        print(file=sys.stderr)
+    sizes = [(b - a) if s is None else len(s) for a, b, s in tasks]
+    results = run_blocks(check_block, [args_of(task) for task in tasks], sizes, jobs, "局面の検査")
     cnt = {"bad": 0, "rt": 0, "ill": 0, "next": 0}
     ex_all: dict[str, list[str]] = {k: [] for k in cnt}
     n_in_check = 0
-    for c, e, bad, m in results:  # type: ignore[misc]
+    for c, e, bad, m in results:
         n_in_check += m
         for key in cnt:
             cnt[key] += c[key]
@@ -425,6 +436,59 @@ def check_positions(path: Path, total: int, sample: int, probs: Problems, seed: 
     probs.add("記録された指し手がその局面で合法でない", cnt["ill"], ex_all["ill"])
     probs.add("指し手を指した局面が次のレコードの局面と違う", cnt["next"], ex_all["next"])
     return n, n_in_check
+
+
+def count_block(path: str, total: int, start: int, stop: int, max_abs: int | None, in_check: bool) -> tuple[int, ...]:
+    """局面 start..stop-1 を数える (並列に呼ばれる)。
+
+    戻り値: (|score| >= max_abs の局面, 王手の局面, その両方の局面, 読めない局面)。前の 3 つに、読めない局面は入れない。
+    読めない局面は、40 バイトすべて 0 のレコードと、(in_check のときだけ分かる) PackedSfen として読めない局面。
+    """
+    a = np.array(open_records(Path(path), total)[start:stop])
+    readable = a.any(axis=1)
+    big = np.zeros(len(a), dtype=bool) if max_abs is None else np.abs(scores_of(a).astype(np.int32)) >= max_abs
+    check = np.zeros(len(a), dtype=bool)
+    if in_check:
+        check, ok = check_flags(a)
+        readable &= ok
+    big &= readable
+    return tuple(int(np.count_nonzero(m)) for m in (big, check, big & check, ~readable))
+
+
+def count_positions(path: Path, total: int, max_abs: int | None, in_check: bool, jobs: int) -> int:
+    """--count: 条件に合う局面を除いた局面数を表示する。戻り値は終了コード。"""
+    if in_check:
+        require_cshogi("--skip-in-check")
+    ranges = [(a, min(total, a + CHECK_BLOCK)) for a in range(0, total, CHECK_BLOCK)]
+    results = run_blocks(count_block, [(str(path), total, a, b, max_abs, in_check) for a, b in ranges],
+                         [b - a for a, b in ranges], jobs, "局面を数える")
+    n_big, n_check, n_both, n_bad = (sum(x) for x in zip(*results))
+
+    def line(label: str, n: int) -> None:
+        print(f"  {label}: {fmt_n(n)} 局面 ({100 * n / total:.2f}%)")
+
+    print(f"\n局面数   {fmt_n(total)}")
+    if max_abs is not None or in_check or n_bad:
+        print("除く局面")
+    if max_abs is not None:
+        line(f"|score| >= {max_abs}", n_big)
+    if in_check:
+        line("王手", n_check)
+    if max_abs is not None and in_check:
+        line("上の 2 つの両方", n_both)
+    if n_bad:
+        line("読めない局面 (壊れているので数えない)", n_bad)
+    rest = total - n_bad - n_big - n_check + n_both
+    print(f"残り     {fmt_n(rest)} ({100 * rest / total:.2f}%)")
+    if max_abs is not None:
+        n_read = total - n_bad - n_check
+        print(f"\nBulletOu が PSV を 1 回読むときの局面数   {fmt_n(n_read)}"
+              + (" (王手の局面だけを除いた数)" if in_check else ""))
+        print("  score_drop_abs の局面は、重み 0 でバッチに入ります。positions_per_superbatch はこの数から決めてください")
+        print("  (SFNNv20 の学習では score_drop_abs の局面も読み飛ばすので、「残り」の数から決めます)")
+    if n_bad:
+        print("\n壊れた局面があります。--count を付けずに調べてください")
+    return 1 if n_bad else 0
 
 
 class KifuCheck:
@@ -543,7 +607,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--positions-only", action="store_true",
                    help="対局の続きでない PSV (--output-branch / --output-better の出力など) 用。局数・勝敗の向き・"
                         "次の局面とのつながりを調べず、形式と局面ごとの検査だけをする")
+    c = p.add_argument_group("局面数だけを数える")
+    c.add_argument("--count", action="store_true",
+                   help="検査はせずに、全局面を数える (--sample は使わない)。次の 2 つで、除く局面を指定できる")
+    c.add_argument("--skip-in-check", action="store_true",
+                   help="--count で、王手がかかっている局面を除く (BulletOu の skip_in_check。cshogi が必要)")
+    c.add_argument("--max-abs", type=int, default=None, metavar="V",
+                   help="--count で、|score| が V 以上の局面を除く (BulletOu の score_drop_abs と同じ値を指定する)")
     args = p.parse_args(argv)
+    if not args.count and (args.skip_in_check or args.max_abs is not None):
+        raise SystemExit("--skip-in-check / --max-abs は --count と一緒に使ってください")
+    if args.count and (args.kifu is not None or args.fix or args.target_games is not None):
+        raise SystemExit("--count は --kifu / --fix / --target-games と一緒には使えません")
+    if args.max_abs is not None and args.max_abs < 1:
+        raise SystemExit("--max-abs は 1 以上にしてください")
     if args.positions_only and (args.kifu is not None or args.fix or args.target_games is not None):
         raise SystemExit("--positions-only は --kifu / --fix / --target-games と一緒には使えません")
 
@@ -567,6 +644,8 @@ def main(argv: list[str] | None = None) -> int:
     if total == 0:
         print("局面が 1 つもありません")
         return 1
+    if args.count:
+        return count_positions(path, total, args.max_abs, args.skip_in_check, args.jobs)
 
     t0 = time.monotonic()
     need_games = args.kifu is not None or args.fix
