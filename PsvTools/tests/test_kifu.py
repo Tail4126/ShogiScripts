@@ -27,6 +27,8 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
+
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
 sys.path.insert(0, str(TOOLS))
@@ -276,6 +278,49 @@ class NameTests(Base):
         src = self.write("u.kifu", "先手：A🙂\n後手：B\n手数----指手---------消費時間--\n   1 ７六歩(77)\n   2 投了\n")
         self.assertIn("「?」にした対局", self.convert(src, "--to", "kif", "-o", self.dir))
         self.assertNotIn("「?」にした対局", self.convert(src, "--to", "kifu", "-o", self.dir / "out"))
+
+
+class ZeroScoreTests(Base):
+    """--zero-as-no-score: floodgate の「'** 0」(定跡の手など) を評価値なしとみなす。"""
+    MOVES = "+7776FU -3334FU +2726FU -8384FU +2625FU -8485FU +6978KI -4132KI".split()
+
+    def scores(self, stars: list[str | None], *opts: str) -> tuple[dict[int, int], str]:
+        """各手の後に「'** 値」(None なら書かない) を書いた CSA を JSONL にし、それを PSV にして、手数 → 評価値にする。"""
+        body = "".join(f"{m}\nT1\n" + (f"'** {s}\n" if s is not None else "") for m, s in zip(self.MOVES, stars))
+        csa = self.write("g.csa", "V2\nN+a\nN-b\nPI\n+\n" + body + "%TORYO\n")
+        self.convert(csa, "--to", "kifujsonl", "-o", self.dir / "g.jsonl", "--force")
+        log = self.convert(self.dir / "g.jsonl", "--to", "psv", "-o", self.dir / "g.psv", "--force", *opts)
+        a = np.fromfile(self.dir / "g.psv", dtype=np.uint8).reshape(-1, 40)
+        return {int(r[36]) + 256 * int(r[37]): int(r[32:34].copy().view("<i2")[0]) for r in a}, log
+
+    def test_book_then_scores(self) -> None:
+        """先手・後手それぞれで最初から続く 0 だけを除き、その後の 0 は残す。評価値のない手は飛ばして数える。"""
+        stars = ["0", "0", None, "0", "50", "0", "0", "-20"]  # 先手は 5 手目、後手は 8 手目から 0 でない
+        both = ("--skip-no-score", "--zero-as-no-score")
+        self.assertEqual(self.scores(stars, "--skip-no-score")[0], {2: 0, 3: 0, 5: 0, 6: -50, 7: 0, 8: 0})
+        got, log = self.scores(stars, *both)
+        self.assertEqual(got, {6: -50, 8: 0})  # 8 = 先手の 7 手目の 0 (5 手目より後なので残る)
+        self.assertRegex(log, r"評価値なしとみなした局面 \(--zero-as-no-score\): 4 局面")
+
+    def test_side_always_zero(self) -> None:
+        got, _ = self.scores(["10", "0"] * 4, "--skip-no-score", "--zero-as-no-score")
+        self.assertEqual(got, {2: -10, 4: -10, 6: -10, 8: -10})
+        got, _ = self.scores(["0"] * 8, "--skip-no-score", "--zero-as-no-score")
+        self.assertEqual(got, {})
+
+    def test_warns_without_skip(self) -> None:
+        got, log = self.scores(["0", "0", "30", "40"] + [None] * 4, "--zero-as-no-score")
+        self.assertEqual(got, {1: 0, 2: 0, 3: 0, 4: -30, 5: 40, 6: 0, 7: 0, 8: 0})
+        self.assertIn("--skip-no-score も付けて", log)
+
+    def test_jsonl_keeps_zero(self) -> None:
+        """kifujsonl には 0 のまま書き、一緒に書いた psv に書いた局面だけが written になる。"""
+        self.scores(["0", "0", "30", "40"] + [None] * 4)
+        self.convert(self.dir / "g.csa", "--to", "psv", "kifujsonl", "-o", self.dir / "both",
+                     "--skip-no-score", "--zero-as-no-score")
+        d = self.jsonl(self.dir / "both" / "games.jsonl")[0]
+        self.assertEqual([p.get("play") for p in d["plies"]][:4], ["cp 0", "cp 0", "cp 30", "cp -40"])  # 指した側から見た値
+        self.assertEqual([p["ply"] for p in d["plies"] if p.get("written")], [4, 5])
 
 
 class SelfplayKifuTests(Base):

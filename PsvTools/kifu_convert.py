@@ -56,6 +56,8 @@
   --min-rate R        CSA の black_rate / white_rate (floodgate) が両方 R 以上の対局だけ書く
   --min-ply N         教師の形式に書く局面を N 手目から (既定 1 = 開始局面から。hcpe3 は候補手なし、pack は評価値なしにする)
   --skip-no-score     評価値のない局面を psv / hcpe に書かない
+  --zero-as-no-score  先手・後手それぞれで、最初から続く対局時の評価値 0 (定跡の手や、評価値を出さないエンジンの「'** 0」など) を
+                      「評価値なし」とみなす (教師の形式だけ。--skip-no-score と一緒に使う)
   --drop-scores       評価値を読まない (評価値 0 の教師になる)
   --broken drop|split 局面のつながらない psv / hcpe の対局 (局面の抜け・途中の開始局面・勝敗の食い違い・
                       非合法手) を書かない (drop。既定) か、つながる所で分けて書く (split)
@@ -113,6 +115,8 @@ psv / hcpe の対局の区切り
       floodgate  「'** 24 -3334FU …」(指した側の探索の値。先手から見た値。読み筋は次の手から)
     指した手の探索の値は「対局時の評価値」として持ち、psv / hcpe / hcpe3 / pack に書くときは、局面の評価値 (ShogiGUI の
     解析など) がない局面に限り、指した後の局面の評価値として使う。
+    定跡の手などに 0 と書くエンジンの 0 は、本物の 0 と区別できないのでそのまま使う。--zero-as-no-score を付けると、
+    先手・後手それぞれで 0 でない評価値が初めて出るまでの 0 を「評価値なし」とみなす (その後の 0 は残す)。
   - 他のソフトの KIF / KI2 のコメントにある「評価値 123」は、--comment-score black|mover を付けたときだけ評価値として読む
     (コメントとしてはいつも残す)。
   - 読んだ対局の終局の表記 (「まで…先手の勝ち」・%TORYO など) と、最後の局面から分かる勝敗が食い違う対局は、
@@ -394,13 +398,28 @@ def play_scores(g: KGame) -> dict[int, int]:
     return out
 
 
-def teacher_scores(g: KGame) -> dict[int, int] | None:
+def leading_zeros(scores: dict[int, int]) -> set[int]:
+    """play_scores() のうち、指した側ごとに、0 でない評価値が初めて出るまでの 0 の局面。1 局を通して 0 の側はすべて。"""
+    out = set()
+    started = [False, False]
+    for k in sorted(scores):
+        if scores[k]:
+            started[k % 2] = True
+        elif not started[k % 2]:
+            out.add(k)
+    return out
+
+
+def teacher_scores(g: KGame, zero_as_none: bool = False) -> tuple[dict[int, int] | None, int]:
     """教師の形式に書く局面の評価値。局面の評価値がない局面は、対局時の評価値で補う (yo_selfplay の棋譜は補わない)。
-    補うものがなければ None。"""
+    補うものがなければ None。zero_as_none (--zero-as-no-score) なら、最初から続く 0 では補わない。
+    2 つ目は、それで補わなかった局面の数 (指し手のない最後の局面は数えない)。"""
     if has_selfplay(g):
-        return None
-    extra = {k: v for k, v in play_scores(g).items() if k not in g.scores}
-    return {**extra, **g.scores} if extra else None
+        return None, 0
+    play = play_scores(g)
+    fake = {k for k in leading_zeros(play) if k not in g.scores} if zero_as_none else set()
+    extra = {k: v for k, v in play.items() if k not in g.scores and k not in fake}
+    return ({**extra, **g.scores} if extra else None), sum(k < len(g.moves) for k in fake)
 
 
 def encode_kifu(lines: list[str], fmt: str, cfg: argparse.Namespace, rep: Report) -> bytes:
@@ -468,8 +487,11 @@ def render(g: KGame, cfg: argparse.Namespace) -> Rendered:
     # 教師の形式は局面の評価値を使う。局面の評価値がない対局 (floodgate・将棋所・ShogiGUI の対局だけの棋譜) は、
     # 対局時の評価値 (指した側の探索の値) を指した後の局面の評価値にする
     tg = g
-    if any(f in TEACHER for f in cfg.formats) and (ps := teacher_scores(g)) is not None:
-        tg = KGame(**{**g.__dict__, "scores": ps})
+    n_fake = 0
+    if any(f in TEACHER for f in cfg.formats):
+        ps, n_fake = teacher_scores(g, cfg.zero_as_no_score)
+        if ps is not None:
+            tg = KGame(**{**g.__dict__, "scores": ps})
     paired = "psv" in cfg.formats  # psv と kifujsonl を一緒に書くと、JSONL は psv の対局・局面と組になる
     unknown_skip = g.result == "unknown" and cfg.unknown_result == "skip"
     psv_rows = teacher_rows(tg, cfg, final=g.final_record)
@@ -488,6 +510,8 @@ def render(g: KGame, cfg: argparse.Namespace) -> Rendered:
             continue
         elif fmt in KIFU_TEXT and g.result == "unknown" and g.reason == "unknown":
             rep.add(fmt, "unknown_abort")
+        if fmt in TEACHER:
+            rep.add(fmt, "zero_as_none", n_fake)
         rows = psv_rows if fmt == "psv" else teacher_rows(tg, cfg, final=False) if fmt == "hcpe" else None
         account(g2, fmt, rep, cfg, rows)
         try:
@@ -962,7 +986,8 @@ EPILOG = r"""
     → 11 月までを学習用、12 月をテスト用にする (同じ対局が両方に入らない)。どちらも psv_rescore.py で評価値を入れる
 
   floodgate の強い対局だけを、棋譜のコメントの評価値 (「'** 123」) つきで PSV にする
-    kifu_convert.py D:\kifu\floodgate --to psv -o fg.psv --min-rate 3500 --skip-no-score --dedup-games --jobs 8
+    kifu_convert.py D:\kifu\floodgate --to psv -o fg.psv --min-rate 3500 --skip-no-score --zero-as-no-score ^
+      --dedup-games --jobs 8
 
   ShogiGUI・将棋所で指した (解析した) 棋譜を、棋譜の評価値つきで PSV にする
     kifu_convert.py gui_kifu --to psv -o gui.psv --skip-no-score
@@ -1076,6 +1101,10 @@ def main(argv: list[str] | None = None) -> int:
                         "(ランダムな序盤・--skip-in-check などで除いた局面) も書く")
     g.add_argument("--skip-no-score", action="store_true",
                    help="psv / hcpe に、評価値のない局面を書かない (既定では 0 を書く。棋譜のコメントの評価値だけで教師を作るときなど)")
+    g.add_argument("--zero-as-no-score", action="store_true",
+                   help="先手・後手それぞれで、0 でない評価値が初めて出るまでの対局時の評価値 0 (定跡の手や、評価値を出さない"
+                        "エンジンの「'** 0」など) を「評価値なし」とみなす。その後の 0 は残す。psv / hcpe / hcpe3 / pack に書く"
+                        "ときだけ働く (kifujsonl や棋譜の形式には 0 のまま書く)。--skip-no-score と一緒に使う")
     g.add_argument("--encoding", choices=["cp932", "utf-8"], default="cp932",
                    help="kif / ki2 / csa を書く文字コード (kifu / ki2u は UTF-8)")
     g.add_argument("--sfen-startpos", choices=["startpos", "sfen"], default="startpos",
@@ -1100,6 +1129,9 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("cshogi が必要です (pip install cshogi。AVX2 のない CPU では cshogi パッチ版)")
     if not cfg.inputs and not cfg.input_list:
         p.error("入力を指定してください")
+    if cfg.zero_as_no_score and not cfg.skip_no_score and any(f in ("psv", "hcpe") for f in cfg.formats):
+        log.warning("--zero-as-no-score だけでは、評価値なしとみなした局面にも 0 を書くので、psv / hcpe は変わりません。"
+                    "--skip-no-score も付けてください")
 
     inputs = collect_inputs(cfg.inputs, cfg.fmt_from, cfg.input_list)
     if not inputs:

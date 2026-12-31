@@ -242,6 +242,7 @@ NOTE_TEXT = {
     "engine_info_lost": "対局時の探索の深さ・ノード数・時間が消えた対局 (CSA の「'**」は評価値と読み筋だけ)",
     "play_as_score": "局面の評価値がないので、対局時の評価値 (floodgate の「'**」・将棋所の評価値など) を指した後の"
                      "局面の評価値にした局面",
+    "zero_as_none": "最初から続く評価値 0 なので、評価値なしとみなした局面 (--zero-as-no-score)",
     "cand_lost": "hcpe3 の候補手と訪問回数が消えた対局",
     "cand_set": "候補手がないので、指した手 1 つ (訪問回数 1) を候補手にした対局",
     "final_lost": "指し手のない最後の局面 (投了の局面など) の評価値が消えた対局",
@@ -265,7 +266,7 @@ class Report:
         for where in dict.fromkeys(w for w, _ in self.counts):
             items = [(k, n) for (w, k), n in self.counts.items() if w == where]
             unit = lambda k: "局面" if k.startswith(("score", "minply", "written")) or k in ("in_result_mismatch", "in_comment_score",
-                                                                            "play_as_score") \
+                                                                            "play_as_score", "zero_as_none") \
                 else "ファイル" if k == "in_archive_other" else "局"
             head = "入力" if where == "in" else f"→ {where}"
             out.append(f"  {head}:")

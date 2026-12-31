@@ -231,6 +231,40 @@ class ShuffleTest(ToolTest):
                 self.assertLessEqual(abs(int(r["score"]) - mean), 0.5001)
                 self.assertEqual(int(r["result"]), result)
 
+    def test_max_abs(self) -> None:
+        """--max-abs: 詰みでない V 以上のレコードはまとめる前に、詰みのある局面はまとめた後に除く。"""
+        a = records(40000, self.rng, 9000)
+        a["score"] = self.rng.integers(-3000, 3001, len(a))
+        a["score"][self.rng.random(len(a)) < 0.05] = 28000
+        a["score"][self.rng.random(len(a)) < 0.05] = -28001
+        a["score"][self.rng.random(len(a)) < 0.03] = 31990
+        a["score"][self.rng.random(len(a)) < 0.03] = -31980
+        a["score"][self.rng.random(len(a)) < 0.02] = 27999
+        p = self.save("a.psv", a)
+        groups = collections.defaultdict(list)
+        for r in a:
+            groups[r["sfen"].tobytes()].append(int(r["score"]))
+        want = {}
+        for key, v in groups.items():
+            rest = [x for x in v if abs(x) < 28000]
+            if rest and max(map(abs, v)) < 31754:
+                want[key] = sum(rest) / len(rest)
+        plain = a[np.abs(a["score"].astype(int)) < 28000]
+        for mem in (1000, 1):
+            for conflict in ("skip", "last"):
+                s = self.shuffle(p, "--memory-mib", mem, "--dedup-mode", "mean", "--dedup-mate-conflict", conflict, "--max-abs", 28000)
+                self.assertEqual({r["sfen"].tobytes() for r in s}, set(want))
+                self.assertEqual(len(s), len(want))
+                for r in s:
+                    self.assertLessEqual(abs(int(r["score"]) - want[r["sfen"].tobytes()]), 0.5001)
+            s = self.shuffle(p, "--memory-mib", mem, "--max-abs", 28000)  # まとめないとき
+            self.assertTrue(np.array_equal(np.sort(s.view("V40")), np.sort(plain.view("V40"))))
+        # --lambda で変わる前の score で判定する (V が小さくても、変えた後の値では除かない)
+        base = ("--dedup-mode", "mean", "--dedup-space", "winrate", "--dedup-scale", 600, "--dedup-result-prior", 5, "--max-abs", 2000)
+        n = [len(self.shuffle(p, *base, *lam)) for lam in ((), ("--lambda", 0.5))]
+        self.assertEqual(n[0], n[1])
+        self.assertEqual(len(self.shuffle(p, "--max-abs", 1, out="z.psv")), int(np.count_nonzero(a["score"] == 0)))
+
     def test_eval_only(self) -> None:
         real, extra = records(2000, self.rng, 900), records(2000, self.rng)
         extra["sfen"][:1000] = real["sfen"][:1000]
@@ -434,6 +468,71 @@ class CshogiTest(ToolTest):
         rc, text = self.run_tool(psv_check, self.save("c.psv", a), "--sample", 0, "--positions-only")
         self.assertEqual(rc, 0, text)
         self.assertIn("王手の局面    25.00% (1 / 4 局面。", text)
+
+    def test_count(self) -> None:
+        """--count: 王手の局面と |score| の大きい局面を除いた数。"""
+        a = np.zeros(8, dtype=REC)
+        buf = np.zeros(32, dtype=np.uint8)
+        # 王手は 0・2 番目。score の境目 (3000 ちょうどは除く、2999 は残す) と、abs が int16 に収まらない -32768
+        for i, score in enumerate((0, 3000, -3000, 2999, -2999, -32768, 0)):
+            turn, rook = ("w", "4R4") if i in (0, 2) else ("b", "3R5")
+            board = cshogi.Board(f"4k4/9/9/9/{rook}/9/9/9/4K4 {turn} r2b4g4s4n4l18p 1")
+            self.assertEqual(board.is_check(), i in (0, 2))
+            board.to_psfen(buf)
+            a[i] = (buf, score, 0, 10 + i, 0, 0)
+        a[7] = a[6]
+        psv = self.save("c.psv", a)
+        for opts, rest in ((), 8), (("--skip-in-check",), 6), (("--max-abs", 3000), 5), (("--skip-in-check", "--max-abs", 3000), 4):
+            rc, text = self.run_tool(psv_check, psv, "--count", *opts)
+            self.assertEqual(rc, 0, text)
+            self.assertIn(f"残り     {rest} (", text)
+            if "--max-abs" in opts:  # score_drop_abs の局面は BulletOu のバッチに入る
+                self.assertIn(f"1 回読むときの局面数   {6 if '--skip-in-check' in opts else 8}", text)
+        self.assertIn("上の 2 つの両方: 1 局面", text)
+
+        # 並列に数えても同じ。塊の切れ目で数え落とさない
+        with mock.patch.object(psv_check, "PARALLEL_MIN", 1), mock.patch.object(psv_check, "CHECK_BLOCK", 3):
+            self.assertEqual(self.run_tool(psv_check, psv, "--count", "--skip-in-check", "--max-abs", 3000, "--jobs", 2)[1], text)
+
+        # 壊れたレコード (玉の升が範囲外、すべて 0) は数えず、終了コードは 1
+        a["sfen"][3][:2] = 0xFF
+        a[4:5] = np.zeros(1, dtype=REC)
+        rc, text = self.run_tool(psv_check, self.save("bad.psv", a), "--count", "--skip-in-check", "--max-abs", 3000)
+        self.assertEqual(rc, 1, text)
+        self.assertIn("残り     2 (", text)
+        self.assertIn("読めない局面 (壊れているので数えない): 2 局面", text)
+
+        for opts, message in ((("--skip-in-check",), "--count と一緒に"), (("--max-abs", 3000), "--count と一緒に"),
+                              (("--count", "--fix"), "一緒には使えません"), (("--count", "--max-abs", 0), "1 以上")):
+            rc, text = self.run_tool(psv_check, psv, *opts)
+            self.assertEqual(rc, 1, text)
+            self.assertIn(message, text)
+
+    def test_shuffle_skip_in_check(self) -> None:
+        """psv_shuffle.py --skip-in-check: 王手の局面と読めない局面だけを除く。並列でも出力は同じ。"""
+        a = np.concatenate([self.real_game(1, 60, 1) for _ in range(40)])
+        a["score"] = np.arange(len(a)) % 100
+        a["sfen"][5][:2] = 0xFF  # 玉の升が範囲外
+        a["sfen"][9] = 0
+        a["score"][::50] = 28000
+        board, keep = cshogi.Board(), []
+        for i, r in enumerate(a):
+            if i not in (5, 9):
+                board.set_psfen(r["sfen"].copy())
+            keep.append(i not in (5, 9) and not board.is_check() and r["score"] < 28000)
+        self.assertGreater(len(a) - sum(keep), 60)
+        p, q = self.save("a.psv", a), self.save("b.psv", a[keep])
+        for mem in (1000, 1):
+            outs = []
+            for src, opts in ((q, ()), (p, ("--skip-in-check", "--max-abs", 28000, "--jobs", 1)),
+                              (p, ("--skip-in-check", "--max-abs", 28000, "--jobs", 2))):
+                with mock.patch.object(psv_shuffle, "FILTER_BLOCK", 100):
+                    rc, text = self.run_tool(psv_shuffle, src, "-o", self.dir / "s.psv", "--seed", 3, "--force",
+                                             "--memory-mib", mem, "--dedup-mode", "median", "--dedup-result", "majority", *opts)
+                self.assertEqual(rc, 0, text)
+                outs.append(self.load("s.psv"))
+            self.assertTrue(np.array_equal(outs[1], outs[2]))
+            self.assertTrue(np.array_equal(np.sort(outs[0].view("V40")), np.sort(outs[1].view("V40"))))
 
     def test_check_positions(self) -> None:
         games = [self.real_game(1, 30, 1), self.real_game(31, 25, 1), self.real_game(1, 40, -1)]
